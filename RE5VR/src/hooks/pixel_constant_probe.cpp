@@ -1,4 +1,5 @@
 #include "pixel_constant_probe.h"
+#include "d3d9_hooks.h"
 #include "fade_probe.h"
 #include "head_hide_probe.h"
 #include "../util/log.h"
@@ -70,7 +71,7 @@ HRESULT WINAPI hkSetPixelShaderConstantF(IDirect3DDevice9* This, UINT StartRegis
 {
     FadeProbe_OnSetPixelShaderConstantF(StartRegister, pConstantData, Vector4fCount);
 
-    if (Vector4fCount >= 1 && StartRegister < g_live.size() && pConstantData) {
+    if (g_snapshotArmed && Vector4fCount >= 1 && StartRegister < g_live.size() && pConstantData) {
         LiveRegister& live = g_live[StartRegister];
         live.everSet = true;
         std::memcpy(live.value, pConstantData, sizeof(live.value));
@@ -168,7 +169,7 @@ void PixelConstantProbe_Install(IDirect3DDevice9* pDevice)
         Log_Printf("PixelConstantProbe_Install: MH_CreateHook failed -> %d", static_cast<int>(st));
         return;
     }
-    st = MH_EnableHook(pTarget);
+    st = Hooks_IsBatchHookInstall() ? MH_QueueEnableHook(pTarget) : MH_EnableHook(pTarget);
     Log_Printf("PixelConstantProbe_Install: SetPixelShaderConstantF hook enabled -> %d", static_cast<int>(st));
 }
 

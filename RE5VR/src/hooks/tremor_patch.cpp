@@ -16,15 +16,12 @@
 // will not sit still no matter how steady you are, and the IK spends its
 // effort fighting it.
 //
-// The four sites came from the trainer, found without reading a line of its
-// code. It is packed and has no readable strings, so instead the game's own
-// code section was recorded with the option off, the option was switched on,
-// and the two were compared from inside the process. Eleven megabytes of
-// code, four differences:
-//
-//   exe+20CB47   B0 01                    -> 32 C0
-//                mov al,1                 -> xor al,al
-//                A predicate that says tremors are on, forced to false.
+// The three weapon-tremor sites came from the trainer (a fourth site,
+// exe+20DB47, was later removed after disassembly showed it was uChain::IsValid
+// at 0x0060DAB0 rather than a tremor predicate, which froze Sheva's necklace
+// and hair physics in bind pose). The trainer is packed and has no readable
+// strings, so instead the game's own code section was recorded with the option
+// off, switched on, and compared from inside the process:
 //
 //   exe+76D78D   8B 90 28 01 00 00        -> 31 D2 EB 02 90 90
 //                mov edx,[eax+128]        -> xor edx,edx / jmp +2 / nop nop
@@ -35,6 +32,9 @@
 //   exe+786227   F3 0F 10 83 AC 00 00 00  -> 0F 57 C0 EB 03 90 90 90
 //                movss xmm0,[ebx+AC]      -> xorps xmm0,xmm0 / jmp +3 / nops
 //                A float load of +0xAC, replaced with zero.
+//
+// Note: exe+20DB47 (0x0060DB47) is uChain::IsValid() and MUST remain unpatched
+// so character chain physics (Sheva's necklace, hair, earrings) simulate normally.
 //
 // Each replacement is exactly as long as what it replaces, with a short jump
 // over the padding, so nothing downstream shifts and every one of them is
@@ -60,7 +60,6 @@ struct Site {
 // at 0x1000 - so every address was short by exactly that. The bytes it found
 // were real, they were simply a page adrift from where I went looking.
 const Site kSites[] = {
-    { 0x20DB47, { 0xB0, 0x01 }, { 0x32, 0xC0 }, 2 },
     { 0x76E78D, { 0x8B, 0x90, 0x28, 0x01, 0x00, 0x00 }, { 0x31, 0xD2, 0xEB, 0x02, 0x90, 0x90 }, 6 },
     { 0x76E80E, { 0x8B, 0xB0, 0x28, 0x01, 0x00, 0x00 }, { 0x31, 0xF6, 0xEB, 0x02, 0x90, 0x90 }, 6 },
     { 0x787227, { 0xF3, 0x0F, 0x10, 0x83, 0xAC, 0x00, 0x00, 0x00 },

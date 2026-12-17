@@ -43,6 +43,15 @@ void RenderSize_OnBeforeReset(D3DPRESENT_PARAMETERS* pp);
 // Reset hook, after the real Reset.
 void RenderSize_OnReset(HRESULT hr);
 
+// Installs hooks on RE5's in-game resolution getter/setter so PC Settings
+// shows and adjusts the player's own resolution without altering VR's.
+void RenderSize_Install();
+
+// True while full-res-per-eye is actively holding or switching to VR's own
+// frame size (used so transient Reset/game-menu transitions don't shrink
+// OpenXR eye swapchains).
+bool RenderSize_IsHoldingVrSize();
+
 struct RenderSizeStatus {
     bool available = false;  // this exe matches what the patch was made for
     bool active = false;     // RE5 is rendering at the VR size right now

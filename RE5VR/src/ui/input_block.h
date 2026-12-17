@@ -41,6 +41,8 @@ void InputBlock_Install();
 
 void InputBlock_SetBlocking(bool blocking);
 bool InputBlock_IsBlocking();
+void InputBlock_SetDisableGameMouse(bool disable);
+bool InputBlock_GetDisableGameMouse();
 
 // The game's window, for the mod's own DirectInput pad. Call once it is known.
 void InputBlock_SetWindow(HWND hwnd);

@@ -1,4 +1,5 @@
 #include "culling_patch.h"
+#include "d3d9_hooks.h"
 #include "aim_finder.h"
 #include "camera_rig_hook.h"
 #include "../render/stereo_test.h"
@@ -7,6 +8,7 @@
 
 #include <MinHook.h>
 #include <windows.h>
+#include <intrin.h>
 
 #include <atomic>
 #include <cmath>
@@ -38,12 +40,274 @@
 // Open question at the time of writing: level geometry may be culled by a
 // different routine (a box test?) - being checked separately.
 
+extern "C" volatile unsigned char g_shadowLodOverrideActive = 0;
+extern "C" float g_shadowCascadeLodScale = 1.0f / (0.5f * 1.483f);
+extern "C" void* g_shadowMode1LodTrampoline = nullptr;
+extern "C" void* g_shadowMode1LodResume = nullptr;
+extern "C" void* g_shadowMode0LodTrampoline = nullptr;
+extern "C" void* g_shadowMode0LodResume = nullptr;
+
+__declspec(naked) void ShadowMode1LodDiv_Stub()
+{
+    __asm {
+        pushfd
+        cmp byte ptr [g_shadowLodOverrideActive], 0
+        je use_orig_m1
+        popfd
+        divss xmm1, dword ptr [g_shadowCascadeLodScale]
+        jmp dword ptr [g_shadowMode1LodResume]
+    use_orig_m1:
+        popfd
+        jmp dword ptr [g_shadowMode1LodTrampoline]
+    }
+}
+
+__declspec(naked) void ShadowMode0LodDiv_Stub()
+{
+    __asm {
+        pushfd
+        cmp byte ptr [g_shadowLodOverrideActive], 0
+        je use_orig_m0
+        popfd
+        divss xmm0, dword ptr [g_shadowCascadeLodScale]
+        jmp dword ptr [g_shadowMode0LodResume]
+    use_orig_m0:
+        popfd
+        jmp dword ptr [g_shadowMode0LodTrampoline]
+    }
+}
+
 namespace {
 
 constexpr uintptr_t kOffSphereVisible = 0x435A90;
+constexpr uintptr_t kOffSCameraSphereVisible = 0x042190;
+constexpr uintptr_t kOffSCameraAABBVisible = 0x042300;
+constexpr uintptr_t kOffSCameraUpdateViewportsTail = 0x041F8C;
+constexpr uintptr_t kOffSRenderSetCameraMatricesTail = 0x1F2C72;
+constexpr uintptr_t kOffBioModelCullFrustum = 0x430DA0;
+constexpr uintptr_t kOffPlayerVtable0 = 0x0077FDF0;
+constexpr uintptr_t kOffShadowDraw = 0x22D230;
+constexpr uintptr_t kOffShadowMode1LodDiv = 0x22D3A8;
+constexpr uintptr_t kOffShadowMode0LodDiv = 0x22EA11;
+constexpr uintptr_t kOffShadowRecvPrepared = 0x237E51;
+constexpr uintptr_t kOffShadowSetSize = 0x23C8A0;
+constexpr uintptr_t kOffCameraGetProjectionMatrix = 0x435C50;
+constexpr uintptr_t kRetOffShadowBuildCascadeProj = 0x2398C6;
+
+constexpr float kVrMainEffectiveProj22 = 3.2f;
+constexpr float kShadowCascadeEffectiveProj22 = 1.483f; // cot(68 deg / 2), matches shadow FOV
+constexpr float kShadowCascadeMaxFovDeg = 68.0f;        // tighter crisp cascades while covering feet/ledges
+constexpr float kShadowCascadeMaxAspect = 1.45f;        // replaces bogus 2.000 SBS double-wide backbuffer aspect
+
+bool g_shadowLodDivHooksOk = false;
 
 typedef bool(__fastcall* SphereVisible_t)(void* camera, void* edxUnused, const float* sphere);
 SphereVisible_t g_origSphereVisible = nullptr;
+
+typedef bool(__fastcall* SCameraSphereVisible_t)(void* sCam, void* edxUnused, int viewportIdx, const float* pos, float radius);
+SCameraSphereVisible_t g_origSCameraSphereVisible = nullptr;
+
+typedef bool(__fastcall* SCameraAABBVisible_t)(void* sCam, void* edxUnused, int viewportIdx, const void* aabb);
+SCameraAABBVisible_t g_origSCameraAABBVisible = nullptr;
+
+typedef int(__fastcall* BioModelCullFrustum_t)(void* model, void* edxUnused, void* renderCtx);
+BioModelCullFrustum_t g_origBioModelCullFrustum = nullptr;
+uintptr_t g_playerVtable0 = 0;
+
+typedef void(__fastcall* ShadowDraw_t)(void* shadow, void* edxUnused, void* renderCtx);
+ShadowDraw_t g_origShadowDraw = nullptr;
+
+typedef void(__fastcall* ShadowSetSize_t)(void* shadow, void* edxUnused, unsigned int size);
+ShadowSetSize_t g_origShadowSetSize = nullptr;
+
+typedef void*(__fastcall* CameraGetProj_t)(void* camera, void* edxUnused, float* outMatrix);
+CameraGetProj_t g_origCameraGetProj = nullptr;
+
+uintptr_t g_exeBase = 0;
+std::atomic<float> g_lastVrMainLodScale{ 0.0f };
+
+bool ComputeLodScaleFromSRender(uintptr_t base, float effectiveProj22, float* outLodScale)
+{
+    if (!base || !(effectiveProj22 > 0.0f) || !outLodScale)
+        return false;
+    __try {
+        unsigned char* sRender = *reinterpret_cast<unsigned char**>(base + 0xE345D4);
+        if (!sRender)
+            return false;
+        const float baseLodDist = *reinterpret_cast<const float*>(sRender + 0x28);
+        if (!(baseLodDist > 0.01f && baseLodDist < 1e6f))
+            return false;
+        *outLodScale = 1.0f / (baseLodDist * effectiveProj22);
+        return true;
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        return false;
+    }
+}
+
+unsigned char* ReadRenderViewSafe(void* renderCtx, unsigned char* outViewType)
+{
+    if (!renderCtx)
+        return nullptr;
+    __try {
+        unsigned char* rv = *reinterpret_cast<unsigned char**>(static_cast<unsigned char*>(renderCtx) + 8);
+        if (rv && outViewType)
+            *outViewType = *reinterpret_cast<const unsigned char*>(rv + 0x1FC);
+        return rv;
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        return nullptr;
+    }
+}
+
+bool WriteLodScaleSafe(unsigned char* renderView, float val, float* outPrev)
+{
+    if (!renderView)
+        return false;
+    __try {
+        float* pLodScale = reinterpret_cast<float*>(renderView + 0x1F0);
+        if (outPrev)
+            *outPrev = *pLodScale;
+        *pLodScale = val;
+        return true;
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        return false;
+    }
+}
+
+int __fastcall hkBioModelCullFrustum(void* model, void* edxUnused, void* renderCtx)
+{
+    if (!CameraRigHook_IsVrActive() || !model || !renderCtx)
+        return g_origBioModelCullFrustum(model, edxUnused, renderCtx);
+    __try {
+        const unsigned char* rv = *reinterpret_cast<const unsigned char* const*>(
+            static_cast<const unsigned char*>(renderCtx) + 8);
+        if (!rv)
+            return g_origBioModelCullFrustum(model, edxUnused, renderCtx);
+        const unsigned char viewType = *reinterpret_cast<const unsigned char*>(rv + 0x1FC);
+        const bool isShadowCast = (viewType == 8 || viewType == 0x80);
+        if (!isShadowCast && viewType != 1 && viewType != 4)
+            return g_origBioModelCullFrustum(model, edxUnused, renderCtx);
+
+        const uintptr_t vt = *reinterpret_cast<const uintptr_t*>(model);
+        const bool isPlayer = g_playerVtable0 && vt && (*reinterpret_cast<const uintptr_t*>(vt) == g_playerVtable0);
+        if (isPlayer)
+            return 0x3F;
+        if (isShadowCast)
+            return g_origBioModelCullFrustum(model, edxUnused, renderCtx);
+
+        const unsigned char* m = static_cast<const unsigned char*>(model);
+        const unsigned int jointCount = *reinterpret_cast<const unsigned int*>(m + 0x314);
+        const void* joints = *reinterpret_cast<void* const*>(m + 0x318);
+        if (jointCount >= 8 && jointCount <= 512 && joints != nullptr)
+            return 0x3F; // keep MainScene / ShadowRecv skinned characters visible in wide VR peripheral view
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+    }
+    return g_origBioModelCullFrustum(model, edxUnused, renderCtx);
+}
+
+bool ReadShadowLightDirSafe(void* shadow, float outDir[3])
+{
+    if (!shadow || !outDir)
+        return false;
+    __try {
+        const float* ld = reinterpret_cast<const float*>(static_cast<const unsigned char*>(shadow) + 0x100);
+        if (!std::isfinite(ld[0]) || !std::isfinite(ld[1]) || !std::isfinite(ld[2]))
+            return false;
+        const float len = std::sqrt(ld[0] * ld[0] + ld[1] * ld[1] + ld[2] * ld[2]);
+        if (!(len > 0.05f && len < 1e3f))
+            return false;
+        outDir[0] = ld[0] / len;
+        outDir[1] = ld[1] / len;
+        outDir[2] = ld[2] / len;
+        return true;
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        return false;
+    }
+}
+
+void __fastcall hkShadowSetSize(void* shadow, void* edxUnused, unsigned int size)
+{
+    if (size == 0x400u)
+        size = 0x800u; // upgrade HIGH 1024x1024 shadow map to 2048x2048
+    g_origShadowSetSize(shadow, edxUnused, size);
+}
+
+void __fastcall hkShadowDraw(void* shadow, void* edxUnused, void* renderCtx)
+{
+    const bool vrActive = CameraRigHook_IsVrActive() && !StereoTest_IsInTheatre();
+    if (!vrActive || !renderCtx) {
+        if (!vrActive)
+            g_shadowLodOverrideActive = 0;
+        g_origShadowDraw(shadow, edxUnused, renderCtx);
+        return;
+    }
+
+    unsigned char viewType = 0;
+    unsigned char* renderView = ReadRenderViewSafe(renderCtx, &viewType);
+
+    const uintptr_t base = g_exeBase ? g_exeBase : reinterpret_cast<uintptr_t>(GetModuleHandleA(nullptr));
+    float shadowLodScale = 0.0f;
+    if (!ComputeLodScaleFromSRender(base, kShadowCascadeEffectiveProj22, &shadowLodScale))
+        shadowLodScale = 1.0f / (0.5f * kShadowCascadeEffectiveProj22);
+    g_shadowCascadeLodScale = shadowLodScale;
+    g_shadowLodOverrideActive = 1;
+
+    if (shadow && viewType == 1 && g_origShadowSetSize != nullptr) {
+        __try {
+            const unsigned int curSize = *reinterpret_cast<const unsigned int*>(
+                static_cast<const unsigned char*>(shadow) + 0x2D4);
+            if (curSize == 0x400u)
+                g_origShadowSetSize(shadow, nullptr, 0x800u);
+        } __except (EXCEPTION_EXECUTE_HANDLER) {
+        }
+    }
+
+    bool beganShadowDraw = false;
+    if (viewType == 1) {
+        float lightDir[3] = {};
+        const bool haveLightDir = ReadShadowLightDirSafe(shadow, lightDir);
+        CameraRigHook_BeginShadowDraw(shadow, haveLightDir ? lightDir : nullptr);
+        beganShadowDraw = true;
+    }
+
+    float savedLodScale = 0.0f;
+    bool restored = false;
+    if (!g_shadowLodDivHooksOk && renderView && viewType == 1)
+        restored = WriteLodScaleSafe(renderView, shadowLodScale, &savedLodScale);
+
+    g_origShadowDraw(shadow, edxUnused, renderCtx);
+
+    if (restored && renderView)
+        WriteLodScaleSafe(renderView, savedLodScale, nullptr);
+    if (beganShadowDraw)
+        CameraRigHook_EndShadowDraw();
+}
+
+void* __fastcall hkCameraGetProjectionMatrix(void* camera, void* edxUnused, float* outMatrix)
+{
+    if (CameraRigHook_IsVrActive() && !StereoTest_IsInTheatre() && camera && g_exeBase != 0) {
+        const uintptr_t retOff = reinterpret_cast<uintptr_t>(_ReturnAddress()) - g_exeBase;
+        if (retOff == kRetOffShadowBuildCascadeProj) {
+            unsigned char fakeCam[0x28];
+            bool copied = false;
+            __try {
+                std::memcpy(fakeCam, camera, sizeof(fakeCam));
+                copied = true;
+            } __except (EXCEPTION_EXECUTE_HANDLER) {
+                copied = false;
+            }
+            if (copied) {
+                float* pAspect = reinterpret_cast<float*>(fakeCam + 0x20);
+                if (*pAspect > kShadowCascadeMaxAspect && *pAspect < 10.0f)
+                    *pAspect = kShadowCascadeMaxAspect;
+                float* pFov = reinterpret_cast<float*>(fakeCam + 0x24);
+                if (*pFov > kShadowCascadeMaxFovDeg && *pFov < 179.9f)
+                    *pFov = kShadowCascadeMaxFovDeg;
+                return g_origCameraGetProj(fakeCam, edxUnused, outMatrix);
+            }
+        }
+    }
+    return g_origCameraGetProj(camera, edxUnused, outMatrix);
+}
 
 volatile LONG g_calls = 0;
 volatile LONG g_wouldCull = 0;
@@ -67,7 +331,7 @@ std::atomic<void*> g_lastCamera{ nullptr };
 // reach changes. Cutscenes only: in normal play this would hand the renderer
 // far more to draw for nothing, and the frame budget is not free.
 constexpr uintptr_t kOffFrustumPlanes[6] = { 0xE0, 0xF0, 0x100, 0x110, 0x120, 0x130 };
-constexpr float kPlanePushOut = 4000.0f;
+constexpr float kPlanePushOut = 100000.0f;
 
 // MOVE IT TO THE EYE, THEN WIDEN IT (2026-09-26, user: "so do proper culling
 // then", after "the culling not rendering 360 degrees basically").
@@ -105,38 +369,70 @@ constexpr float kPlanePushOut = 4000.0f;
 // on every plane: the new frustum CONTAINS the old one, whatever the hook was
 // called for and however far the eye has wandered. Eye-centred where that
 // helps, and never less than the game asked for anywhere else.
-void MoveAndWidenFrustum(void* camera, const float delta[3], float by)
+void AdjustPlanes(float (*planes)[4], const float delta[3], float totalBy)
 {
-    auto* bytes = static_cast<unsigned char*>(camera);
-    for (uintptr_t off : kOffFrustumPlanes) {
-        float* plane = reinterpret_cast<float*>(bytes + off);
-        const float nx = plane[0], ny = plane[1], nz = plane[2];
-        // Only touch something that really looks like a unit normal: this runs
-        // on whatever pointer the game passed in.
+    if (!planes || !(totalBy >= 0.0f && totalBy < 1e6f))
+        return;
+    for (int i = 0; i < 6; ++i) {
+        const float nx = planes[i][0], ny = planes[i][1], nz = planes[i][2];
         const float len2 = nx * nx + ny * ny + nz * nz;
-        if (len2 < 0.9f || len2 > 1.1f)
+        if (len2 < 0.5f || len2 > 2.0f)
             return;
     }
-    // And never carry a NaN into the planes. One of these reaching a plane
-    // distance makes every comparison against it false, which culls the entire
-    // world and turns the screen black - which is precisely what happened.
     float move[3] = {};
-    float reach = 0.0f;
     if (delta) {
         for (int k = 0; k < 3; ++k) {
             if (!(delta[k] > -1e6f && delta[k] < 1e6f))
                 return;
             move[k] = delta[k];
         }
-        reach = std::sqrt(move[0] * move[0] + move[1] * move[1] + move[2] * move[2]);
     }
+    for (int i = 0; i < 6; ++i) {
+        float* plane = planes[i];
+        const float len2 = plane[0] * plane[0] + plane[1] * plane[1] + plane[2] * plane[2];
+        if (len2 > 1e-6f) {
+            const float invLen = 1.0f / std::sqrt(len2);
+            plane[0] *= invLen;
+            plane[1] *= invLen;
+            plane[2] *= invLen;
+            plane[3] *= invLen;
+        }
+        plane[3] -= plane[0] * move[0] + plane[1] * move[1] + plane[2] * move[2];
+        plane[3] += totalBy;
+    }
+}
+
+void ExpandPlanesInPlace(float (*planes)[4], float by)
+{
+    if (!(by >= 0.0f && by < 1e5f))
+        return;
+    AdjustPlanes(planes, nullptr, by);
+}
+
+void MoveAndWidenPlanes(float (*planes)[4], const float delta[3], float by)
+{
     if (!(by >= 0.0f && by < 1e6f))
         return;
-    for (uintptr_t off : kOffFrustumPlanes) {
-        float* plane = reinterpret_cast<float*>(bytes + off);
-        plane[3] -= plane[0] * move[0] + plane[1] * move[1] + plane[2] * move[2];
-        plane[3] += by + reach;
+    float reach = 0.0f;
+    if (delta) {
+        for (int k = 0; k < 3; ++k) {
+            if (!(delta[k] > -1e6f && delta[k] < 1e6f))
+                return;
+        }
+        reach = std::sqrt(delta[0] * delta[0] + delta[1] * delta[1] + delta[2] * delta[2]);
     }
+    // Push all 6 frustum planes outward by 200,000 units (2 km) in addition to `by + reach`
+    // so skyboxes, high crates/roofs, low ground, and peripheral geometry never get culled
+    // and always pass the "completely inside frustum" bitmask test in sRender::CullSubmesh.
+    AdjustPlanes(planes, delta, by + reach + 200000.0f);
+}
+
+void MoveAndWidenFrustum(void* camera, const float delta[3], float by)
+{
+    if (!camera)
+        return;
+    auto* bytes = static_cast<unsigned char*>(camera);
+    MoveAndWidenPlanes(reinterpret_cast<float(*)[4]>(bytes + kOffFrustumPlanes[0]), delta, by);
 }
 
 void WidenFrustum(void* camera, float by)
@@ -336,6 +632,34 @@ bool __fastcall hkSphereVisible(void* camera, void* edxUnused, const float* sphe
     return true;
 }
 
+bool __fastcall hkSCameraSphereVisible(void* sCam, void* edxUnused, int viewportIdx, const float* pos, float radius)
+{
+    if (CameraRigHook_IsVrActive()) {
+#if RE5VR_DIAGNOSTICS
+        const bool visible = g_origSCameraSphereVisible(sCam, edxUnused, viewportIdx, pos, radius);
+        InterlockedIncrement(&g_calls);
+        if (!visible)
+            InterlockedIncrement(&g_wouldCull);
+#endif
+        return true;
+    }
+    return g_origSCameraSphereVisible(sCam, edxUnused, viewportIdx, pos, radius);
+}
+
+bool __fastcall hkSCameraAABBVisible(void* sCam, void* edxUnused, int viewportIdx, const void* aabb)
+{
+    if (CameraRigHook_IsVrActive()) {
+#if RE5VR_DIAGNOSTICS
+        const bool visible = g_origSCameraAABBVisible(sCam, edxUnused, viewportIdx, aabb);
+        InterlockedIncrement(&g_calls);
+        if (!visible)
+            InterlockedIncrement(&g_wouldCull);
+#endif
+        return true;
+    }
+    return g_origSCameraAABBVisible(sCam, edxUnused, viewportIdx, aabb);
+}
+
 // ---- Widening the planes where they are built (2026-09-17) --------------
 // The F7 watchpoint caught exe+437793 writing the planes, inside a routine that
 // builds all six from the camera's corners:
@@ -349,82 +673,45 @@ bool __fastcall hkSphereVisible(void* camera, void* edxUnused, const float* sphe
 //
 // This runs every frame for every camera, which is what the sphere test does
 // not, so widening here reaches every culling test in the game rather than the
-// one rare consumer. Scripted cameras only: in normal play the camera rig hook
-// already widens the game's own culling FOV, and doing both would hand the
-// renderer far more to draw for nothing.
+// one rare consumer.
 void* g_frustumTrampoline = nullptr;
 bool g_frustumHooked = false;
+
+void* g_sCameraViewportsTrampoline = nullptr;
+bool g_sCameraViewportsHooked = false;
+
+void* g_sRenderMatricesTrampoline = nullptr;
+bool g_sRenderMatricesHooked = false;
+
+void* g_shadowRecvTrampoline = nullptr;
+bool g_shadowRecvHooked = false;
 
 volatile LONG g_widened = 0;
 volatile LONG g_frustumBuilds = 0;
 
-void FrustumBuilt(void* camera)
+extern "C" void __cdecl FrustumBuilt(void* camera)
 {
     if (!camera || !CameraRigHook_IsVrActive())
         return;
+    void* mainCam = camerafind::g_mainCamera.load(std::memory_order_relaxed);
+    if (mainCam && camera != mainCam)
+        return;
     InterlockedIncrement(&g_frustumBuilds);
-    // "Always" is the diagnostic that settles it (2026-09-17). Gating on our
-    // guess at what a cutscene is means a failure to widen and a wrong guess
-    // look exactly alike from the outside, and the log only said it had
-    // widened ONCE PER SESSION, so there was no way to tell whether it ran
-    // during the cutscene at all.
-    // Pushed out by however far the eye has actually been moved (2026-09-23,
-    // user: "there is also a slight graphics flicker" ... "it's the level
-    // geometry that flickers"). The game builds this frustum around the camera
-    // IT thinks it is drawing from, and the eye is now somewhere else in three
-    // different ways: leaning, roomscale, and the hold that keeps you in your
-    // body during an action. Anything past the edge of the game's frustum has
-    // been thrown away before we ever see it, and at the edge of vision that
-    // reads as scenery blinking.
-    //
-    // So the amount is measured rather than assumed. Standing still and not
-    // leaning it is nothing and this costs nothing; lean a foot out from a
-    // wall and the frustum reaches a foot further, plus a margin. Far cheaper
-    // than the flat four thousand units the cutscene path uses, which is why
-    // that one was only ever allowed to run during cutscenes.
-    // AN ACTION CAMERA IS NOT A SCRIPTED ONE (2026-09-25, user: "I think the
-    // solution is to fix culling during a cutscene camera for the in game
-    // stuff", and the checkerboarding during actions before it).
-    //
-    // The full four thousand units of push-out was reserved for
-    // InScriptedCamera, which means the rig has gone QUIET. A kick, a stomp, a
-    // vault and a chest reveal never make it go quiet - the rig keeps being
-    // called throughout - so all of those got `moved + 25` instead, twenty-five
-    // units of margin against a camera that has just walked several metres away
-    // from where the eye is being held. Everything outside the game camera's own
-    // frustum is thrown away before it is drawn, and what is left has holes in
-    // it.
-    //
-    // Worse, `moved` is measured while the eyes are built and read here on the
-    // next frame's draws, so during the fastest part of a camera pulling away it
-    // is always behind.
-    //
-    // So the eye being a long way from the camera is enough on its own, whatever
-    // the rig is doing. Thirty units to start, ten to stop, so it cannot chatter
-    // on the boundary, and the stale reading has four thousand units of slack to
-    // be wrong inside instead of twenty-five.
-    // The frustum goes WHERE THE EYE IS, every frame, however small the
-    // difference - that part is exact and costs a dot product. What is left
-    // for the widening is only the angle the headset sees beyond the game's
-    // own FOV, which does not grow with how far the camera has wandered.
     float delta[3] = {};
     StereoTest_EyeOffset(delta);
-    const float moved = StereoTest_EyeOffsetUnits();
-    const bool always = XrInput_GetSettings().wideCullAlways || CameraRigHook_InScriptedCamera();
-    // A margin for the angle, and for this reading being a frame old. It no
-    // longer has to stand in for the distance, so it does not need thousands.
-    const float by = always ? kPlanePushOut : 150.0f;
+    const float by = kPlanePushOut;
     __try {
-        MoveAndWidenFrustum(camera, delta, by);
+        const float* firstPlane = reinterpret_cast<const float*>(static_cast<const unsigned char*>(camera) + kOffFrustumPlanes[0]);
+        if (firstPlane[3] <= 1e7f)
+            MoveAndWidenFrustum(camera, delta, by);
     } __except (EXCEPTION_EXECUTE_HANDLER) {
         return;
     }
-    camerafind::Round(camera);
-    if (XrInput_GetSettings().cameraFollowsEye)
-        camerafind::PutTheCameraOnTheEye(camera, delta);
-    (void)moved;
     InterlockedIncrement(&g_widened);
 }
+
+typedef void(__cdecl* CallFrustumBuilt_t)(void*);
+CallFrustumBuilt_t g_callFrustumBuilt = &FrustumBuilt;
 
 __declspec(naked) void FrustumBuiltHook_Stub()
 {
@@ -432,11 +719,174 @@ __declspec(naked) void FrustumBuiltHook_Stub()
         pushad
         pushfd
         push esi
-        call FrustumBuilt
+        call g_callFrustumBuilt
         add esp, 4
         popfd
         popad
         jmp g_frustumTrampoline
+    }
+}
+
+// ---- System 2: sCamera Viewport Frustum (sCamera::UpdateViewports tail at exe+0x041F8C) ----
+// sCamera (*(uintptr_t*)(base + 0xE3457C)) stores up to 8 viewports of stride 0x5E0.
+// Each viewport has its uCamera* at +0x34 and 6 frustum planes at +0x60 .. +0xBC.
+extern "C" void __cdecl SCameraViewportsBuilt()
+{
+    if (!CameraRigHook_IsVrActive())
+        return;
+    const uintptr_t base = reinterpret_cast<uintptr_t>(GetModuleHandleA(nullptr));
+    if (!base)
+        return;
+    void* mainCam = camerafind::g_mainCamera.load(std::memory_order_relaxed);
+    float delta[3] = {};
+    StereoTest_EyeOffset(delta);
+    __try {
+        unsigned char* sCam = *reinterpret_cast<unsigned char**>(base + 0xE3457C);
+        if (!sCam)
+            return;
+        for (int i = 0; i < 8; ++i) {
+            unsigned char* vp = sCam + i * 0x5E0;
+            void* vpCam = *reinterpret_cast<void**>(vp + 0x34);
+            if (vpCam != nullptr && (i == 0 || !mainCam || vpCam == mainCam)) {
+                MoveAndWidenPlanes(reinterpret_cast<float(*)[4]>(vp + 0x60), delta, kPlanePushOut);
+                InterlockedIncrement(&g_widened);
+            }
+        }
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+    }
+}
+
+typedef void(__cdecl* CallSCameraViewportsBuilt_t)();
+CallSCameraViewportsBuilt_t g_callSCameraViewportsBuilt = &SCameraViewportsBuilt;
+
+__declspec(naked) void SCameraViewportsBuiltHook_Stub()
+{
+    __asm {
+        pushad
+        pushfd
+        call g_callSCameraViewportsBuilt
+        popfd
+        popad
+        jmp g_sCameraViewportsTrampoline
+    }
+}
+
+// ---- System 3: sRender Submesh/Skybox Frustum & LOD Scale (sRender::SetCameraMatrices tail at exe+0x1F2C72) ----
+// At 0x005F2C72 (exe+0x1F2C72), `ebx` holds the render context (`this`), and `*(void**)(ebx + 8)` is `renderView`.
+//   1. `renderView + 0x180 .. +0x1DC` holds the 6 submesh/skybox frustum planes tested by `sRender::CullSubmesh` (0x00591FA0).
+//   2. `renderView + 0x1F0` holds `mLodScale = 1.0f / (sRender->mBaseLodDist * Proj._22)`.
+//      In all 12 model draw passes, `quantizedDepth = -(int)(z_view * mLodScale)` is compared against
+//      `[mesh + 0xF0]` (LOD0 -> LOD1) and `[mesh + 0xF4]` (LOD1 -> LOD2).
+//      Because VR's wider FOV shrinks `Proj._22 = cot(fovY / 2)`, `mLodScale` was inflated ~3x-6.7x,
+//      causing models to drop to low-poly LODs too close!
+//      Overriding `mLodScale` with an effective `Proj._22` of 10.0f keeps `quantizedDepth` monotonic for draw sorting
+//      while pushing high-poly LOD0 ~4x further out than flat-screen vanilla RE5.
+extern "C" void __cdecl RenderViewBuilt(void* renderCtx)
+{
+    if (!renderCtx || !CameraRigHook_IsVrActive() || StereoTest_IsInTheatre())
+        return;
+    const uintptr_t base = reinterpret_cast<uintptr_t>(GetModuleHandleA(nullptr));
+    float delta[3] = {};
+    StereoTest_EyeOffset(delta);
+    __try {
+        unsigned char* renderView = *reinterpret_cast<unsigned char**>(static_cast<unsigned char*>(renderCtx) + 8);
+        if (!renderView)
+            return;
+
+        // Only widen frustum planes on main scene view (viewType == 1).
+        // ShadowCast (8) and ShadowBlock (0x80) keep tight light frustums, while receiving the
+        // main-scene mLodScale override so shadow casters draw at crisp LOD 0 matching receivers.
+        const unsigned char viewType = *reinterpret_cast<unsigned char*>(renderView + 0x1FC);
+        const bool isMainScene = (viewType == 1);
+        const bool isShadowCaster = (viewType == 8 || viewType == 0x80);
+        if (!isMainScene && !isShadowCaster)
+            return;
+
+        // 1. Widen all 6 sRender submesh/skybox frustum planes at renderView + 0x180 for main scene only
+        if (isMainScene) {
+            MoveAndWidenPlanes(reinterpret_cast<float(*)[4]>(renderView + 0x180), delta, kPlanePushOut);
+            InterlockedIncrement(&g_widened);
+        }
+
+        // 2. Keep LOD0 consistent across main scene and shadow casters (0x595AD0 / 0x597220)
+        unsigned char* sRender = base ? *reinterpret_cast<unsigned char**>(base + 0xE345D4) : nullptr;
+        if (sRender) {
+            *reinterpret_cast<int*>(sRender + 0x17550) = 0; // force mLodOffset = 0 (highest quality LOD table)
+        }
+        float* pLodScale = reinterpret_cast<float*>(renderView + 0x1F0);
+        float vrLodScale = 0.0f;
+        if (ComputeLodScaleFromSRender(base, kVrMainEffectiveProj22, &vrLodScale)) {
+            *pLodScale = vrLodScale;
+        } else if (*pLodScale > 0.0f && *pLodScale < 1e6f) {
+            *pLodScale *= 0.08f;
+            vrLodScale = *pLodScale;
+        }
+        if (isMainScene && vrLodScale > 0.0f && vrLodScale < 1e6f) {
+            g_lastVrMainLodScale.store(vrLodScale, std::memory_order_relaxed);
+        }
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+    }
+}
+
+typedef void(__cdecl* CallRenderViewBuilt_t)(void*);
+CallRenderViewBuilt_t g_callRenderViewBuilt = &RenderViewBuilt;
+
+__declspec(naked) void RenderViewBuiltHook_Stub()
+{
+    __asm {
+        pushad
+        pushfd
+        push ebx
+        call g_callRenderViewBuilt
+        add esp, 4
+        popfd
+        popad
+        jmp g_sRenderMatricesTrampoline
+    }
+}
+
+extern "C" void __cdecl ShadowRecvPrepared(void* renderCtx)
+{
+    if (!renderCtx || !CameraRigHook_IsVrActive() || StereoTest_IsInTheatre())
+        return;
+    const uintptr_t base = g_exeBase ? g_exeBase : reinterpret_cast<uintptr_t>(GetModuleHandleA(nullptr));
+    __try {
+        unsigned char* renderView = *reinterpret_cast<unsigned char**>(static_cast<unsigned char*>(renderCtx) + 8);
+        if (!renderView)
+            return;
+
+        // Restore VR main-scene mLodScale before DrawShadowRecv (viewType == 4) runs so shadow
+        // receiver meshes use the exact same LOD 0 geometry as Z-prepass, eliminating black
+        // LOD-mismatch Z-fighting triangles across floors, walls, and characters.
+        float vrLodScale = 0.0f;
+        if (!ComputeLodScaleFromSRender(base, kVrMainEffectiveProj22, &vrLodScale)) {
+            vrLodScale = g_lastVrMainLodScale.load(std::memory_order_relaxed);
+            if (!(vrLodScale > 0.0f && vrLodScale < 1e6f))
+                vrLodScale = 1.0f / (0.5f * kVrMainEffectiveProj22);
+        }
+        *reinterpret_cast<float*>(renderView + 0x1F0) = vrLodScale;
+
+        // Pad the 6 shadow-receiver planes by 1.2m around the Cascade 0 view
+        // so floor directly below Chris stays covered without drawing 3m outside Cascade 0 UVs.
+        ExpandPlanesInPlace(reinterpret_cast<float(*)[4]>(renderView + 0x180), 120.0f);
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+    }
+}
+
+typedef void(__cdecl* CallShadowRecvPrepared_t)(void*);
+CallShadowRecvPrepared_t g_callShadowRecvPrepared = &ShadowRecvPrepared;
+
+__declspec(naked) void ShadowRecvPreparedHook_Stub()
+{
+    __asm {
+        pushad
+        pushfd
+        push dword ptr [ebp + 0x0C]
+        call g_callShadowRecvPrepared
+        add esp, 4
+        popfd
+        popad
+        jmp g_shadowRecvTrampoline
     }
 }
 
@@ -450,6 +900,7 @@ void CullingPatch_NoteMainCamera(void* camera)
 void CullingPatch_Install()
 {
     const uintptr_t base = reinterpret_cast<uintptr_t>(GetModuleHandleA(nullptr));
+    g_exeBase = base;
     void* target = reinterpret_cast<void*>(base + kOffSphereVisible);
 
     // push ebp / mov ebp,esp / and esp,-16 / mov eax,[ebp+8]
@@ -464,7 +915,10 @@ void CullingPatch_Install()
         Log_Printf("CullingPatch_Install: MH_CreateHook failed -> %d", static_cast<int>(st));
         return;
     }
-    st = MH_EnableHook(target);
+    const auto enableHook = [](void* hTarget) -> MH_STATUS {
+        return Hooks_IsBatchHookInstall() ? MH_QueueEnableHook(hTarget) : MH_EnableHook(hTarget);
+    };
+    st = enableHook(target);
     Log_Printf("CullingPatch_Install: frustum sphere-test hook enabled -> %d (target=%p), active while VR is on",
         static_cast<int>(st), target);
 
@@ -479,10 +933,176 @@ void CullingPatch_Install()
     }
     MH_STATUS fst = MH_CreateHook(frustumEnd, reinterpret_cast<void*>(&FrustumBuiltHook_Stub), &g_frustumTrampoline);
     if (fst == MH_OK || fst == MH_ERROR_ALREADY_CREATED)
-        fst = MH_EnableHook(frustumEnd);
+        fst = enableHook(frustumEnd);
     g_frustumHooked = fst == MH_OK;
     Log_Printf("CullingPatch_Install: frustum builder hook at exe+437C10 -> %s (%d)",
         g_frustumHooked ? "OK" : "FAILED", static_cast<int>(fst));
+
+    // sCamera::IsSphereVisible (exe+0x042190) & sCamera::IsAABBVisible (exe+0x042300)
+    void* sCamSphere = reinterpret_cast<void*>(base + kOffSCameraSphereVisible);
+    static const unsigned char kSCamSpherePrologue[] = { 0x55, 0x8B, 0xEC, 0x83, 0xE4, 0xF0, 0x83, 0xEC, 0x08 };
+    if (std::memcmp(sCamSphere, kSCamSpherePrologue, sizeof(kSCamSpherePrologue)) == 0) {
+        MH_STATUS sst = MH_CreateHook(sCamSphere, reinterpret_cast<void*>(&hkSCameraSphereVisible),
+            reinterpret_cast<void**>(&g_origSCameraSphereVisible));
+        if (sst == MH_OK || sst == MH_ERROR_ALREADY_CREATED)
+            sst = enableHook(sCamSphere);
+        Log_Printf("CullingPatch_Install: sCamera::IsSphereVisible hook at exe+42190 -> %d", static_cast<int>(sst));
+    }
+
+    void* sCamAABB = reinterpret_cast<void*>(base + kOffSCameraAABBVisible);
+    static const unsigned char kSCamAABBPrologue[] = { 0x55, 0x8B, 0xEC, 0x83, 0xE4, 0xF0, 0x83, 0xEC, 0x28 };
+    if (std::memcmp(sCamAABB, kSCamAABBPrologue, sizeof(kSCamAABBPrologue)) == 0) {
+        MH_STATUS ast = MH_CreateHook(sCamAABB, reinterpret_cast<void*>(&hkSCameraAABBVisible),
+            reinterpret_cast<void**>(&g_origSCameraAABBVisible));
+        if (ast == MH_OK || ast == MH_ERROR_ALREADY_CREATED)
+            ast = enableHook(sCamAABB);
+        Log_Printf("CullingPatch_Install: sCamera::IsAABBVisible hook at exe+42300 -> %d", static_cast<int>(ast));
+    }
+
+    // sCamera::UpdateViewports tail at exe+0x041F8C: pop edi / pop esi / pop ebx / mov esp,ebp / pop ebp / ret
+    void* sCamVpEnd = reinterpret_cast<void*>(base + kOffSCameraUpdateViewportsTail);
+    static const unsigned char kSCamVpTail[] = { 0x5F, 0x5E, 0x5B, 0x8B, 0xE5, 0x5D, 0xC3 };
+    if (std::memcmp(sCamVpEnd, kSCamVpTail, sizeof(kSCamVpTail)) == 0) {
+        MH_STATUS vst = MH_CreateHook(sCamVpEnd, reinterpret_cast<void*>(&SCameraViewportsBuiltHook_Stub),
+            &g_sCameraViewportsTrampoline);
+        if (vst == MH_OK || vst == MH_ERROR_ALREADY_CREATED)
+            vst = enableHook(sCamVpEnd);
+        g_sCameraViewportsHooked = vst == MH_OK;
+        Log_Printf("CullingPatch_Install: sCamera::UpdateViewports hook at exe+41F8C -> %s (%d)",
+            g_sCameraViewportsHooked ? "OK" : "FAILED", static_cast<int>(vst));
+    } else {
+        Log_Printf("CullingPatch_Install: sCamera::UpdateViewports tail at exe+41F8C doesn't match");
+    }
+
+    // sRender::SetCameraMatrices tail at exe+0x1F2C72: pop edi / pop esi / pop ebx / mov esp,ebp / pop ebp / ret 0Ch
+    void* sRenderEnd = reinterpret_cast<void*>(base + kOffSRenderSetCameraMatricesTail);
+    static const unsigned char kSRenderTail[] = { 0x5F, 0x5E, 0x5B, 0x8B, 0xE5, 0x5D, 0xC2, 0x0C, 0x00 };
+    if (std::memcmp(sRenderEnd, kSRenderTail, sizeof(kSRenderTail)) == 0) {
+        MH_STATUS rst = MH_CreateHook(sRenderEnd, reinterpret_cast<void*>(&RenderViewBuiltHook_Stub),
+            &g_sRenderMatricesTrampoline);
+        if (rst == MH_OK || rst == MH_ERROR_ALREADY_CREATED)
+            rst = enableHook(sRenderEnd);
+        g_sRenderMatricesHooked = rst == MH_OK;
+        Log_Printf("CullingPatch_Install: sRender::SetCameraMatrices hook at exe+1F2C72 (submesh/sky frustum + LOD fix) -> %s (%d)",
+            g_sRenderMatricesHooked ? "OK" : "FAILED", static_cast<int>(rst));
+    } else {
+        Log_Printf("CullingPatch_Install: sRender::SetCameraMatrices tail at exe+1F2C72 doesn't match");
+    }
+
+    // uBioModel::CullFrustum (exe+0x430DA0): keep player, character & NPC meshes/shadows from culling in VR
+    g_playerVtable0 = base + kOffPlayerVtable0;
+    void* bioCullTarget = reinterpret_cast<void*>(base + kOffBioModelCullFrustum);
+    static const unsigned char kBioCullPrologue[] = {
+        0x55, 0x8B, 0xEC, 0x83, 0xE4, 0xF0, 0x83, 0xEC, 0x24, 0x8B, 0xD1
+    };
+    if (std::memcmp(bioCullTarget, kBioCullPrologue, sizeof(kBioCullPrologue)) == 0) {
+        MH_STATUS bst = MH_CreateHook(bioCullTarget, reinterpret_cast<void*>(&hkBioModelCullFrustum),
+            reinterpret_cast<void**>(&g_origBioModelCullFrustum));
+        if (bst == MH_OK || bst == MH_ERROR_ALREADY_CREATED)
+            bst = enableHook(bioCullTarget);
+        Log_Printf("CullingPatch_Install: uBioModel::CullFrustum hook at exe+430DA0 -> %d", static_cast<int>(bst));
+    } else {
+        Log_Printf("CullingPatch_Install: uBioModel::CullFrustum prologue at exe+430DA0 doesn't match");
+    }
+
+    // uShadow::draw (exe+0x22D230): set clean shadow-cascade mLodScale before cascade splits compute
+    void* shadowDrawTarget = reinterpret_cast<void*>(base + kOffShadowDraw);
+    static const unsigned char kShadowDrawPrologue[] = {
+        0x55, 0x8B, 0xEC, 0x83, 0xE4, 0xF8, 0x83, 0xEC, 0x0C, 0x53, 0x56
+    };
+    if (std::memcmp(shadowDrawTarget, kShadowDrawPrologue, sizeof(kShadowDrawPrologue)) == 0) {
+        MH_STATUS sst = MH_CreateHook(shadowDrawTarget, reinterpret_cast<void*>(&hkShadowDraw),
+            reinterpret_cast<void**>(&g_origShadowDraw));
+        if (sst == MH_OK || sst == MH_ERROR_ALREADY_CREATED)
+            sst = enableHook(shadowDrawTarget);
+        Log_Printf("CullingPatch_Install: uShadow::draw hook at exe+22D230 -> %d", static_cast<int>(sst));
+    } else {
+        Log_Printf("CullingPatch_Install: uShadow::draw prologue at exe+22D230 doesn't match");
+    }
+
+    // uShadow::RenderShadowMap pre-draw boundary (exe+0x237E51): restore LOD0 mLodScale & pad planes 3m
+    void* shadowRecvTarget = reinterpret_cast<void*>(base + kOffShadowRecvPrepared);
+    static const unsigned char kShadowRecvBytes[] = {
+        0x83, 0xBB, 0x94, 0x01, 0x00, 0x00, 0x00
+    };
+    if (std::memcmp(shadowRecvTarget, kShadowRecvBytes, sizeof(kShadowRecvBytes)) == 0) {
+        MH_STATUS srt = MH_CreateHook(shadowRecvTarget, reinterpret_cast<void*>(&ShadowRecvPreparedHook_Stub),
+            &g_shadowRecvTrampoline);
+        if (srt == MH_OK || srt == MH_ERROR_ALREADY_CREATED)
+            srt = enableHook(shadowRecvTarget);
+        g_shadowRecvHooked = (srt == MH_OK);
+        Log_Printf("CullingPatch_Install: uShadow::RenderShadowMap hook at exe+237E51 -> %s (%d)",
+            g_shadowRecvHooked ? "OK" : "FAILED", static_cast<int>(srt));
+    } else {
+        Log_Printf("CullingPatch_Install: uShadow::RenderShadowMap bytes at exe+237E51 don't match");
+    }
+
+    // cCamera::GetProjectionMatrix (exe+0x435C50): clamp dynamic wide-FOV to steady shadow cascade FOV
+    void* getProjTarget = reinterpret_cast<void*>(base + kOffCameraGetProjectionMatrix);
+    static const unsigned char kGetProjPrologue[] = {
+        0x55, 0x8B, 0xEC, 0x83, 0xE4, 0xF0, 0xD9, 0x41, 0x20, 0xF3, 0x0F, 0x10, 0x41, 0x24
+    };
+    if (std::memcmp(getProjTarget, kGetProjPrologue, sizeof(kGetProjPrologue)) == 0) {
+        MH_STATUS gpt = MH_CreateHook(getProjTarget, reinterpret_cast<void*>(&hkCameraGetProjectionMatrix),
+            reinterpret_cast<void**>(&g_origCameraGetProj));
+        if (gpt == MH_OK || gpt == MH_ERROR_ALREADY_CREATED)
+            gpt = enableHook(getProjTarget);
+        Log_Printf("CullingPatch_Install: cCamera::GetProjectionMatrix shadow-FOV hook at exe+435C50 -> %d",
+            static_cast<int>(gpt));
+    } else {
+        Log_Printf("CullingPatch_Install: cCamera::GetProjectionMatrix prologue at exe+435C50 doesn't match");
+    }
+
+    // uShadow::setSize (exe+0x23C8A0): upgrade HIGH 1024x1024 shadow maps to 2048x2048
+    void* setSizeTarget = reinterpret_cast<void*>(base + kOffShadowSetSize);
+    static const unsigned char kSetSizePrologue[] = {
+        0x51, 0x8B, 0x44, 0x24, 0x08, 0x83, 0xC0, 0x0F, 0x56, 0x8B, 0xF1, 0x83, 0xE0, 0xF0, 0x39, 0x86
+    };
+    if (std::memcmp(setSizeTarget, kSetSizePrologue, sizeof(kSetSizePrologue)) == 0) {
+        MH_STATUS ssz = MH_CreateHook(setSizeTarget, reinterpret_cast<void*>(&hkShadowSetSize),
+            reinterpret_cast<void**>(&g_origShadowSetSize));
+        if (ssz == MH_OK || ssz == MH_ERROR_ALREADY_CREATED)
+            ssz = enableHook(setSizeTarget);
+        Log_Printf("CullingPatch_Install: uShadow::setSize 2K upgrade hook at exe+23C8A0 -> %d",
+            static_cast<int>(ssz));
+    } else {
+        Log_Printf("CullingPatch_Install: uShadow::setSize prologue at exe+23C8A0 doesn't match");
+    }
+
+    // Targeted shadow-cascade mLodScale divss hooks: avoids mutating shared renderView + 0x1F0 in place
+    void* m1LodTarget = reinterpret_cast<void*>(base + kOffShadowMode1LodDiv);
+    static const unsigned char kShadowMode1LodBytes[] = { 0xF3, 0x0F, 0x5E, 0x88, 0xF0, 0x01, 0x00, 0x00 };
+    bool m1LodOk = false;
+    if (std::memcmp(m1LodTarget, kShadowMode1LodBytes, sizeof(kShadowMode1LodBytes)) == 0) {
+        g_shadowMode1LodResume = reinterpret_cast<void*>(base + 0x22D3B0);
+        MH_STATUS m1t = MH_CreateHook(m1LodTarget, reinterpret_cast<void*>(&ShadowMode1LodDiv_Stub),
+            &g_shadowMode1LodTrampoline);
+        if (m1t == MH_OK || m1t == MH_ERROR_ALREADY_CREATED)
+            m1t = enableHook(m1LodTarget);
+        m1LodOk = (m1t == MH_OK);
+        Log_Printf("CullingPatch_Install: shadow mode 1 mLodScale divss hook at exe+22D3A8 -> %s (%d)",
+            m1LodOk ? "OK" : "FAILED", static_cast<int>(m1t));
+    } else {
+        Log_Printf("CullingPatch_Install: shadow mode 1 mLodScale bytes at exe+22D3A8 don't match");
+    }
+
+    void* m0LodTarget = reinterpret_cast<void*>(base + kOffShadowMode0LodDiv);
+    static const unsigned char kShadowMode0LodBytes[] = { 0xF3, 0x0F, 0x5E, 0x80, 0xF0, 0x01, 0x00, 0x00 };
+    bool m0LodOk = false;
+    if (std::memcmp(m0LodTarget, kShadowMode0LodBytes, sizeof(kShadowMode0LodBytes)) == 0) {
+        g_shadowMode0LodResume = reinterpret_cast<void*>(base + 0x22EA19);
+        MH_STATUS m0t = MH_CreateHook(m0LodTarget, reinterpret_cast<void*>(&ShadowMode0LodDiv_Stub),
+            &g_shadowMode0LodTrampoline);
+        if (m0t == MH_OK || m0t == MH_ERROR_ALREADY_CREATED)
+            m0t = enableHook(m0LodTarget);
+        m0LodOk = (m0t == MH_OK);
+        Log_Printf("CullingPatch_Install: shadow mode 0 mLodScale divss hook at exe+22EA11 -> %s (%d)",
+            m0LodOk ? "OK" : "FAILED", static_cast<int>(m0t));
+    } else {
+        Log_Printf("CullingPatch_Install: shadow mode 0 mLodScale bytes at exe+22EA11 don't match");
+    }
+
+    g_shadowLodDivHooksOk = m1LodOk && m0LodOk;
 }
 
 void CullingPatch_FindPlaneWriter()
@@ -532,39 +1152,12 @@ void CullingPatch_FindCameraWriter()
                    "first, the log says when it settles");
         return;
     }
-    // Round robin, so every candidate can be tried without a rebuild. They all
-    // track the position; only some of them are likely to be what the renderer
-    // reads, and only one of them is likely to be what a melee writes.
-    // AND NOW WE KNOW WHICH ONE (2026-09-26, from the +640 window).
-    //
-    // "fld [esi+3B0] / fstp [esi+640]" - so +3B0 feeds +640, which feeds +30,
-    // which feeds +1F0. One value copied down a pipeline, not four places the
-    // camera keeps its position, which is also why writing into the middle of
-    // it skewed the eyes.
-    //
-    // So there is no reason to cycle any more. Every press watches the source,
-    // and presses are not wasted on copies.
-    //
-    // THE CHAIN, NOT THE COPIES (2026-09-26, from the first two windows).
-    //
-    // +30 is written from +640, and +1F0 is written from +30 - the watchpoint
-    // caught both moves verbatim: "fld [esi+640] / lea eax,[esi+30] / fstp
-    // [eax]", then "fld [esi+30] / fstp [esi+1F0]". So three of the four
-    // places are copies and only the highest is upstream of the rest.
-    //
-    // Which also explains the eyes going wrong when the write was switched on:
-    // it was writing into the middle of that chain, so the camera was being
-    // fed its own position back before the per-eye matrices were built.
-    //
-    // Highest offset first, so the source is the first thing looked at.
     constexpr int kTheSource = 0x3B0;
     int off = -1;
     for (int i = 0; i < camerafind::g_candCount; ++i)
         if (camerafind::g_cand[i] == kTheSource)
             off = kTheSource;
     if (off < 0) {
-        // A different build or a different camera: fall back to the highest,
-        // which is the most likely to be upstream of the others.
         off = camerafind::g_cand[camerafind::g_candCount - 1];
     }
     static char what[96];
@@ -572,20 +1165,6 @@ void CullingPatch_FindCameraWriter()
     AimFinder_Start(static_cast<unsigned char*>(camera) + off, what);
 }
 
-// WHERE THE DISPLACEMENT ENTERS (2026-09-26, from two matched windows).
-//
-// Standing still and vaulting produce exactly the same three writers of +3B0,
-// in the same order, differing only in how often they ran. So the vault does
-// not run different camera code - it runs the same code with a different
-// answer, and watchpoints cannot tell us any more than that.
-//
-// What can is reading the pipeline itself. +3B0 is the source, it is copied to
-// +640, something adds an offset to it there, and it reaches +30 and +1F0 from
-// that. Print all four beside the player position and the stage where the
-// camera stops agreeing with the body names itself.
-//
-// Only while something is actually happening, so ordinary play does not fill
-// the log: the camera has to be at least half a metre from the player.
 void WatchThePipeline()
 {
     void* camera = camerafind::g_mainCamera.load(std::memory_order_relaxed);
@@ -606,19 +1185,6 @@ void WatchThePipeline()
     if (camerafind::g_candCount < 4)
         return;
 
-    // How far each stage has drifted from the player. The first stage that is
-    // a long way out is the one doing it.
-    // SIDEWAYS AND UP, NOT JUST FAR (2026-09-26, user: "oh but it did leave my
-    // body when i jumped off ledges and stuff").
-    //
-    // And a plain distance could never have shown that. A third person camera
-    // ORBITS: it swings from above your head to behind your shoulder at a more
-    // or less fixed radius, so the one number I was printing stays near 170
-    // throughout and reads as "it never moved". It moved the whole time.
-    //
-    // Horizontal distance is the one that tells the truth. In your head it is
-    // near zero and the height is all of it; behind your shoulder the
-    // horizontal part is most of it.
     float away[4], flat[4], up[4];
     for (int i = 0; i < 4; ++i) {
         const float dx = at[i][0] - man[0], dy = at[i][1] - man[1], dz = at[i][2] - man[2];
@@ -634,9 +1200,6 @@ void WatchThePipeline()
     for (int i = 0; i < 4; ++i)
         if (flat[i] > worstFlat)
             worstFlat = flat[i];
-    // Only when the camera is genuinely out to the SIDE of him. Standing in
-    // his head is a large height and almost no horizontal offset, and that is
-    // not worth a line.
     if (worstFlat < 45.0f)
         return;
 
@@ -655,13 +1218,9 @@ void WatchThePipeline()
 
 void CullingPatch_OnEndScene()
 {
+    if (!CameraRigHook_IsVrActive() || StereoTest_IsInTheatre())
+        g_shadowLodOverrideActive = 0;
     WatchThePipeline();
-    // F7 arms it by hand (2026-09-17, user: "How bout I press something on the
-    // keyboard when a cutscene is about to happen?"). Far better than arming
-    // itself: the window is four seconds and fires once, so it has to land on
-    // the moment scenery is actually vanishing, and only the person watching
-    // knows when that is about to be. The checkbox stays for arming as soon as
-    // a camera appears.
     {
         static bool s_wasDown = false;
         const bool down = (GetAsyncKeyState(VK_F7) & 0x8000) != 0;
@@ -691,8 +1250,8 @@ void CullingPatch_OnEndScene()
     const LONG culls = InterlockedExchange(&g_wouldCull, 0);
     const LONG builds = InterlockedExchange(&g_frustumBuilds, 0);
     const LONG widened = InterlockedExchange(&g_widened, 0);
-    if (calls || builds)
-        Log_Printf("CullingPatch: last 5 s - %ld sphere test(s), %ld would have been culled, all drawn; the frustum "
-                   "was built %ld time(s) and widened %ld of them",
+    if (calls || builds || widened)
+        Log_Printf("CullingPatch: last 5 s - %ld sphere/box test(s), %ld would have been culled, all drawn; frustums "
+                   "built %ld time(s) and widened %ld time(s)",
             calls, culls, builds, widened);
 }

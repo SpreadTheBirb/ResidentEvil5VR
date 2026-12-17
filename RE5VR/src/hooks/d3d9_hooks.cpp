@@ -11,6 +11,7 @@
 #include "fade_probe.h"
 #include "fade_patch.h"
 #include "culling_patch.h"
+#include "partner_collision_patch.h"
 #include "query_probe.h"
 #include "skeleton_probe.h"
 #include "state_probe.h"
@@ -31,6 +32,9 @@
 #include <MinHook.h>
 #include <windows.h>
 
+#include <algorithm>
+#include <cmath>
+#include <cstdint>
 #include <cstdio>
 #include <cstring>
 
@@ -123,6 +127,20 @@ typedef HRESULT(WINAPI* CreateDevice_t)(
 
 CreateDevice_t oCreateDevice = nullptr;
 
+UINT SafeFullscreenRefreshHz(UINT requestedHz)
+{
+    if (requestedHz > 0 && requestedHz < 50) {
+        DEVMODEA dm = {};
+        dm.dmSize = sizeof(dm);
+        if (EnumDisplaySettingsA(nullptr, ENUM_CURRENT_SETTINGS, &dm)
+            && dm.dmDisplayFrequency >= 50 && dm.dmDisplayFrequency <= 500) {
+            return static_cast<UINT>(dm.dmDisplayFrequency);
+        }
+        return 60u;
+    }
+    return requestedHz;
+}
+
 HRESULT WINAPI hkCreateDevice(
     IDirect3D9* This,
     UINT Adapter,
@@ -137,6 +155,15 @@ HRESULT WINAPI hkCreateDevice(
         pPresentationParameters ? pPresentationParameters->Windowed : -1,
         pPresentationParameters ? pPresentationParameters->BackBufferWidth : 0,
         pPresentationParameters ? pPresentationParameters->BackBufferHeight : 0);
+
+    if (pPresentationParameters && !pPresentationParameters->Windowed
+        && pPresentationParameters->FullScreen_RefreshRateInHz > 0
+        && pPresentationParameters->FullScreen_RefreshRateInHz < 50) {
+        const UINT safeHz = SafeFullscreenRefreshHz(pPresentationParameters->FullScreen_RefreshRateInHz);
+        Log_Printf("hkCreateDevice: upgrading low fullscreen RefreshRate %uHz -> %uHz",
+            pPresentationParameters->FullScreen_RefreshRateInHz, safeHz);
+        pPresentationParameters->FullScreen_RefreshRateInHz = safeHz;
+    }
 
     HRESULT hr = oCreateDevice(This, Adapter, DeviceType, hFocusWindow, BehaviorFlags,
         pPresentationParameters, ppReturnedDeviceInterface);
@@ -211,6 +238,14 @@ HRESULT WINAPI hkReset(IDirect3DDevice9* This, D3DPRESENT_PARAMETERS* pPresentat
         pPresentationParameters ? pPresentationParameters->BackBufferHeight : 0,
         pPresentationParameters ? pPresentationParameters->Windowed : -1);
     RenderSize_OnBeforeReset(pPresentationParameters);
+    if (pPresentationParameters && !pPresentationParameters->Windowed
+        && pPresentationParameters->FullScreen_RefreshRateInHz > 0
+        && pPresentationParameters->FullScreen_RefreshRateInHz < 50) {
+        const UINT safeHz = SafeFullscreenRefreshHz(pPresentationParameters->FullScreen_RefreshRateInHz);
+        Log_Printf("hkReset: upgrading low fullscreen RefreshRate %uHz -> %uHz",
+            pPresentationParameters->FullScreen_RefreshRateInHz, safeHz);
+        pPresentationParameters->FullScreen_RefreshRateInHz = safeHz;
+    }
     Menu_OnBeforeReset(); // the menu's D3DPOOL_DEFAULT textures and buffers must go first
     StereoTest_OnBeforeDeviceReset(); // and so must the theatre's copy of the frame
     D3D12AddonBridge_NotifyReset(true);
@@ -226,6 +261,100 @@ HRESULT WINAPI hkReset(IDirect3DDevice9* This, D3DPRESENT_PARAMETERS* pPresentat
     RenderSize_OnReset(hr);
     return hr;
 }
+
+constexpr size_t kIDirect3DDevice9_SetGammaRamp = 21;
+constexpr DWORD kRvaSRenderPtr = 0xE345D4;
+constexpr DWORD kOffSRenderGamma = 0x6C;
+
+typedef void(WINAPI* SetGammaRamp_t)(IDirect3DDevice9* This, UINT iSwapChain, DWORD Flags, const D3DGAMMARAMP* pRamp);
+SetGammaRamp_t oSetGammaRamp = nullptr;
+D3DGAMMARAMP g_savedGameRamp = {};
+bool g_haveSavedRamp = false;
+
+void MakeIdentityGammaRamp(D3DGAMMARAMP& out)
+{
+    for (int i = 0; i < 256; ++i) {
+        const WORD v = static_cast<WORD>(i * 257);
+        out.red[i] = v;
+        out.green[i] = v;
+        out.blue[i] = v;
+    }
+}
+
+void WINAPI hkSetGammaRamp(IDirect3DDevice9* This, UINT iSwapChain, DWORD Flags, const D3DGAMMARAMP* pRamp)
+{
+    if (pRamp) {
+        g_savedGameRamp = *pRamp;
+        g_haveSavedRamp = true;
+        const double y = static_cast<double>(pRamp->red[128]) / 65535.0;
+        constexpr double x = 128.0 / 255.0;
+        if (y > 0.005 && y < 0.995) {
+            float invGamma = static_cast<float>(std::log(y) / std::log(x));
+            invGamma = (std::clamp)(invGamma, 0.25f, 4.0f);
+            static float s_lastRampInvGamma = -1.0f;
+            if (std::fabs(invGamma - s_lastRampInvGamma) > 0.01f) {
+                s_lastRampInvGamma = invGamma;
+                Log_Printf("hkSetGammaRamp: invGamma=%.3f (mid=%u)", invGamma,
+                    static_cast<unsigned>(pRamp->red[128]));
+            }
+            D3D12AddonBridge_SetGammaExponent(invGamma);
+        }
+    }
+    if (CameraRigHook_IsVrActive()) {
+        D3DGAMMARAMP ident = {};
+        MakeIdentityGammaRamp(ident);
+        oSetGammaRamp(This, iSwapChain, Flags, &ident);
+        return;
+    }
+    oSetGammaRamp(This, iSwapChain, Flags, pRamp);
+}
+
+bool ReadBytesSafe(const void* addr, void* out, size_t len)
+{
+    __try {
+        std::memcpy(out, addr, len);
+        return true;
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        return false;
+    }
+}
+
+void SyncVrBrightnessFromSRender(IDirect3DDevice9* pDevice)
+{
+    static float s_lastInvGamma = -1.0f;
+    static int s_lastVrActive = -1;
+
+    const uintptr_t base = reinterpret_cast<uintptr_t>(GetModuleHandleA(nullptr));
+    unsigned char* sRender = nullptr;
+    float mGamma = 0.0f;
+    if (base && ReadBytesSafe(reinterpret_cast<const void*>(base + kRvaSRenderPtr), &sRender, sizeof(sRender))
+        && reinterpret_cast<uintptr_t>(sRender) >= 0x10000
+        && ReadBytesSafe(sRender + kOffSRenderGamma, &mGamma, sizeof(mGamma))
+        && std::isfinite(mGamma) && mGamma >= 0.35f && mGamma <= 3.0f) {
+        const float invGamma = (std::clamp)(1.0f / mGamma, 0.25f, 4.0f);
+        D3D12AddonBridge_SetGammaExponent(invGamma);
+        if (std::fabs(invGamma - s_lastInvGamma) > 0.01f) {
+            s_lastInvGamma = invGamma;
+            Log_Printf("Brightness: sRender->mGamma=%.3f -> VR invGamma=%.3f", mGamma, invGamma);
+        }
+    }
+
+    const int vrActive = CameraRigHook_IsVrActive() ? 1 : 0;
+    if (vrActive != s_lastVrActive) {
+        s_lastVrActive = vrActive;
+        if (oSetGammaRamp && pDevice) {
+            if (vrActive) {
+                D3DGAMMARAMP ident = {};
+                MakeIdentityGammaRamp(ident);
+                oSetGammaRamp(pDevice, 0, 0, &ident);
+                Log_Printf("Brightness: cleared windowed D3D9 gamma ramp for VR (single-pass VR blit)");
+            } else if (g_haveSavedRamp) {
+                oSetGammaRamp(pDevice, 0, 0, &g_savedGameRamp);
+                Log_Printf("Brightness: restored native D3D9 gamma ramp for Flat Vanilla");
+            }
+        }
+    }
+}
 // ---- IDirect3DDevice9::Present: the one true frame boundary ------------
 // EndScene fires several times per rendered frame here (once per pass), so
 // it can't mark "a new frame starts now". Present can: stereo_test latches
@@ -236,9 +365,117 @@ typedef HRESULT(WINAPI* Present_t)(IDirect3DDevice9* This, const RECT* pSourceRe
     HWND hDestWindowOverride, const RGNDATA* pDirtyRegion);
 Present_t oPresent = nullptr;
 
+// ---- Dynamic headset refresh-rate pacing & RE5 sMain delta-time lock ----
+typedef void(__fastcall* SMainUpdateTimer_t)(void* sMain, void* edx);
+SMainUpdateTimer_t oSMainUpdateTimer = nullptr;
+bool g_smainTimerHooked = false;
+int g_smainTimerAttempts = 0;
+
+void __fastcall hkSMainUpdateTimer(void* sMain, void* edx)
+{
+    static bool s_savedOrig = false;
+    static float s_origMaxFps = 120.0f;
+    static uint8_t s_origFixedTime = 0;
+    static float s_loggedPeriodMs = 0.0f;
+
+    unsigned char* base = static_cast<unsigned char*>(sMain);
+    const bool vrActive = VRBridge_IsSessionRunning();
+    const float periodMs = vrActive ? VRBridge_GetNominalDisplayPeriodMs() : 0.0f;
+    const bool lockActive = vrActive && base && periodMs >= 5.0f && periodMs <= 25.0f;
+
+    if (lockActive) {
+        if (!s_savedOrig) {
+            s_origMaxFps = *reinterpret_cast<const float*>(base + 0x3C);
+            s_origFixedTime = *reinterpret_cast<const uint8_t*>(base + 0x40);
+            s_savedOrig = true;
+        }
+        // Unlock above 120 Hz and enforce variable timestep so RE5's internal
+        // sleep loop never fights our phase-locked OpenXR xrWaitFrame cadence.
+        *reinterpret_cast<float*>(base + 0x3C) = 240.0f;
+        *reinterpret_cast<uint8_t*>(base + 0x40) = 0;
+    } else if (base && s_savedOrig) {
+        *reinterpret_cast<float*>(base + 0x3C) = s_origMaxFps;
+        *reinterpret_cast<uint8_t*>(base + 0x40) = s_origFixedTime;
+        s_savedOrig = false;
+    }
+
+    oSMainUpdateTimer(sMain, edx);
+
+    if (lockActive) {
+        const float nomFps = *reinterpret_cast<const float*>(base + 0x38);
+        const float timeScale = *reinterpret_cast<const float*>(base + 0x74);
+        float* pDt = reinterpret_cast<float*>(base + 0x68);
+        const float rawDt = *pDt;
+        const float idealDt = (nomFps > 1.0f ? nomFps : 60.0f) * (periodMs / 1000.0f) * timeScale;
+
+        if (timeScale > 0.01f && rawDt > 0.0f && idealDt > 0.0f) {
+            float snappedDt = rawDt;
+            bool snapped = false;
+            if (rawDt >= idealDt * 0.80f && rawDt <= idealDt * 1.25f) {
+                snappedDt = idealDt;
+                snapped = true;
+            } else if (rawDt >= idealDt * 1.80f && rawDt <= idealDt * 2.25f) {
+                snappedDt = idealDt * 2.0f;
+                snapped = true;
+            }
+            if (snapped) {
+                *pDt = snappedDt;
+                // Keep sMain's QPC accumulator phase-aligned so sub-ms scheduling
+                // jitter does not accumulate into periodic double/half steps.
+                *reinterpret_cast<int64_t*>(base + 0x50) = *reinterpret_cast<const int64_t*>(base + 0x48);
+            }
+        }
+        if (std::fabs(periodMs - s_loggedPeriodMs) > 0.25f) {
+            s_loggedPeriodMs = periodMs;
+            Log_Printf("FramePacer: synced to %.1f Hz (period %.2f ms, base step %.4f)",
+                1000.0f / periodMs, periodMs, (nomFps > 1.0f ? nomFps : 60.0f) * (periodMs / 1000.0f));
+        }
+    }
+}
+
+void EnsureTimingHookInstalled()
+{
+    if (g_smainTimerHooked || g_smainTimerAttempts >= 60)
+        return;
+    static ULONGLONG s_lastTryMs = 0;
+    const ULONGLONG now = GetTickCount64();
+    if (s_lastTryMs && now - s_lastTryMs < 500)
+        return;
+    s_lastTryMs = now;
+    ++g_smainTimerAttempts;
+
+    const uintptr_t exeBase = reinterpret_cast<uintptr_t>(GetModuleHandleA(nullptr));
+    if (!exeBase)
+        return;
+    void* target = reinterpret_cast<void*>(exeBase + 0x26E60);
+    static const unsigned char kExpected[10] = { 0x55, 0x8B, 0xEC, 0x83, 0xE4, 0xF8, 0x83, 0xEC, 0x30, 0x53 };
+    unsigned char seen[sizeof(kExpected)] = {};
+    if (!ReadBytesSafe(target, seen, sizeof(seen)))
+        return;
+    if (std::memcmp(seen, kExpected, sizeof(kExpected)) != 0) {
+        if (g_smainTimerAttempts == 1 || g_smainTimerAttempts == 60) {
+            Log_Printf("FramePacer: exe+26E60 bytes %02X %02X %02X %02X - waiting for unpacker (attempt %d)",
+                seen[0], seen[1], seen[2], seen[3], g_smainTimerAttempts);
+        }
+        return;
+    }
+
+    MH_STATUS st = MH_CreateHook(target, reinterpret_cast<void*>(&hkSMainUpdateTimer),
+        reinterpret_cast<void**>(&oSMainUpdateTimer));
+    if (st == MH_OK || st == MH_ERROR_ALREADY_CREATED)
+        st = Hooks_IsBatchHookInstall() ? MH_QueueEnableHook(target) : MH_EnableHook(target);
+    if (st == MH_OK) {
+        g_smainTimerHooked = true;
+        Log_Printf("FramePacer: sMain::updateTimer hook at exe+26E60 enabled (attempt %d)", g_smainTimerAttempts);
+    }
+}
+
 HRESULT WINAPI hkPresent(IDirect3DDevice9* This, const RECT* pSourceRect, const RECT* pDestRect,
     HWND hDestWindowOverride, const RGNDATA* pDirtyRegion)
 {
+    EnsureTimingHookInstalled();
+    SyncVrBrightnessFromSRender(This);
+
     // How many frames a second this machine is actually drawing (2026-09-24,
     // user: "I bet my game is getting 62fps vs his 120"). Worth settling with a
     // number rather than an inference: two machines sharing arms run the same
@@ -261,6 +498,9 @@ HRESULT WINAPI hkPresent(IDirect3DDevice9* This, const RECT* pSourceRect, const 
         }
     }
 
+    // Render VR-only 3D overlays (e.g. held shotgun shell) before flatscreen theatre capture.
+    StereoTest_DrawOverlays(This);
+
     // The theatre first, then the menu on top of it. A menu or a cutscene has
     // been drawn flat across the whole back buffer; this copies it onto a
     // screen in each eye. The mod's own menu is drawn afterwards so that it
@@ -277,11 +517,14 @@ HRESULT WINAPI hkPresent(IDirect3DDevice9* This, const RECT* pSourceRect, const 
         QueryPerformanceCounter(&now);
         FrameTimes_Note(kPhaseMenu, now.QuadPart - pStart.QuadPart);
     }
+    StereoTest_PrePresent();
     const HRESULT hr = oPresent(This, pSourceRect, pDestRect, hDestWindowOverride, pDirtyRegion);
+    StereoTest_NotePresented();
+    VRBridge_WaitForNextFrameTick();
     LARGE_INTEGER afterPresent;
     QueryPerformanceCounter(&afterPresent);
-    CameraRigHook_OnPresent();
     StereoTest_OnPresent();
+    CameraRigHook_OnPresent();
     RenderSize_OnPresent(This);
     {
         LARGE_INTEGER now;
@@ -297,8 +540,8 @@ HRESULT WINAPI hkPresent(IDirect3DDevice9* This, const RECT* pSourceRect, const 
 
 HRESULT WINAPI hkEndScene(IDirect3DDevice9* This)
 {
-    // The menu's own scene: none of the per-frame work below belongs to it.
-    if (Menu_IsDrawing())
+    // The menu's / overlay's own scene: none of the per-frame work below belongs to it.
+    if (Menu_IsDrawing() || StereoTest_IsOverlayDrawing())
         return oEndScene(This);
     ++g_frameCounter;
 
@@ -376,6 +619,13 @@ HRESULT WINAPI hkEndScene(IDirect3DDevice9* This)
 
 } // namespace
 
+static bool g_batchHookInstall = false;
+
+bool Hooks_IsBatchHookInstall()
+{
+    return g_batchHookInstall;
+}
+
 void Hooks_OnD3D9ExCreated(IDirect3D9Ex* pD3D9Ex)
 {
     EnsureMinHookInitialized();
@@ -405,40 +655,55 @@ void Hooks_OnDeviceCreated(IDirect3DDevice9* pDevice)
     if (!g_minHookInitialized)
         return;
 
+    const unsigned long long t0 = GetTickCount64();
+    g_batchHookInstall = true;
+
     void* pTarget = VTableEntry(pDevice, kIDirect3DDevice9_EndScene);
     MH_STATUS st = MH_CreateHook(pTarget, reinterpret_cast<void*>(&hkEndScene),
         reinterpret_cast<void**>(&oEndScene));
     if (st != MH_OK && st != MH_ERROR_ALREADY_CREATED) {
+        g_batchHookInstall = false;
         Log_Printf("Hooks_OnDeviceCreated: MH_CreateHook(EndScene) failed -> %d", static_cast<int>(st));
         return;
     }
 
-    st = MH_EnableHook(pTarget);
-    Log_Printf("Hooks_OnDeviceCreated: EndScene hook enabled -> %d", static_cast<int>(st));
+    st = MH_QueueEnableHook(pTarget);
+    Log_Printf("Hooks_OnDeviceCreated: EndScene hook queued -> %d", static_cast<int>(st));
 
     void* pPresent = VTableEntry(pDevice, kIDirect3DDevice9_Present);
     st = MH_CreateHook(pPresent, reinterpret_cast<void*>(&hkPresent), reinterpret_cast<void**>(&oPresent));
     if (st == MH_OK || st == MH_ERROR_ALREADY_CREATED)
-        st = MH_EnableHook(pPresent);
-    Log_Printf("Hooks_OnDeviceCreated: Present hook enabled -> %d", static_cast<int>(st));
+        st = MH_QueueEnableHook(pPresent);
+    Log_Printf("Hooks_OnDeviceCreated: Present hook queued -> %d", static_cast<int>(st));
 
     // Reset: the menu has to release its D3DPOOL_DEFAULT resources around it.
     void* pReset = VTableEntry(pDevice, kIDirect3DDevice9_Reset);
     st = MH_CreateHook(pReset, reinterpret_cast<void*>(&hkReset), reinterpret_cast<void**>(&oReset));
     if (st == MH_OK || st == MH_ERROR_ALREADY_CREATED)
-        st = MH_EnableHook(pReset);
-    Log_Printf("Hooks_OnDeviceCreated: Reset hook enabled -> %d", static_cast<int>(st));
+        st = MH_QueueEnableHook(pReset);
+    Log_Printf("Hooks_OnDeviceCreated: Reset hook queued -> %d", static_cast<int>(st));
+
+    void* pSetGammaRamp = VTableEntry(pDevice, kIDirect3DDevice9_SetGammaRamp);
+    st = MH_CreateHook(pSetGammaRamp, reinterpret_cast<void*>(&hkSetGammaRamp), reinterpret_cast<void**>(&oSetGammaRamp));
+    if (st == MH_OK || st == MH_ERROR_ALREADY_CREATED)
+        st = MH_QueueEnableHook(pSetGammaRamp);
+    Log_Printf("Hooks_OnDeviceCreated: SetGammaRamp hook queued -> %d", static_cast<int>(st));
 
     ConstantProbe_Install(pDevice);
+#if RE5VR_DIAGNOSTICS
     PixelConstantProbe_Install(pDevice);
+#endif
     QueryProbe_Install(pDevice);
     // Before the game loads its shaders, so every one of them is hashed at creation.
     HudShaders_Install(pDevice);
     StereoTest_Install(pDevice);
+    RenderSize_Install();
     VRBridge_Install();
     CameraRigHook_Install();
+    EnsureTimingHookInstalled();
     FadePatch_Install();
     CullingPatch_Install();
+    PartnerCollisionPatch_Install();
     LaserPatch_Install();
     TremorPatch_Install();
     Ammo_Install();
@@ -448,5 +713,11 @@ void Hooks_OnDeviceCreated(IDirect3DDevice9* pDevice)
 #endif
     // Last: loading re5vr.ini applies settings through everything above.
     InputBlock_Install();
+
+    g_batchHookInstall = false;
+    const MH_STATUS applySt = MH_ApplyQueued();
+    Log_Printf("Hooks_OnDeviceCreated: MH_ApplyQueued -> %d in %llu ms",
+        static_cast<int>(applySt), GetTickCount64() - t0);
+
     Menu_Install(pDevice);
 }

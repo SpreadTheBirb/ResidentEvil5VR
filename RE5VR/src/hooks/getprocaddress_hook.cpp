@@ -11,6 +11,38 @@ namespace {
 typedef FARPROC(WINAPI* GetProcAddress_t)(HMODULE hModule, LPCSTR lpProcName);
 GetProcAddress_t oGetProcAddress = nullptr;
 
+typedef int(WINAPI* MessageBoxA_t)(HWND hWnd, LPCSTR lpText, LPCSTR lpCaption, UINT uType);
+static MessageBoxA_t oMessageBoxA = nullptr;
+
+typedef int(WINAPI* MessageBoxW_t)(HWND hWnd, LPCWSTR lpText, LPCWSTR lpCaption, UINT uType);
+static MessageBoxW_t oMessageBoxW = nullptr;
+
+static int WINAPI hkMessageBoxA(HWND hWnd, LPCSTR lpText, LPCSTR lpCaption, UINT uType)
+{
+    if (lpText) {
+        if (strstr(lpText, "exit") || strstr(lpText, "Exit") ||
+            strstr(lpText, "quit") || strstr(lpText, "Quit") ||
+            strstr(lpText, "sure") || strstr(lpText, "Sure")) {
+            Log_Printf("hkMessageBoxA: automatically confirmed exit dialog ('%s')", lpText);
+            return ((uType & MB_YESNO) || (uType & MB_YESNOCANCEL)) ? IDYES : IDOK;
+        }
+    }
+    return oMessageBoxA(hWnd, lpText, lpCaption, uType);
+}
+
+static int WINAPI hkMessageBoxW(HWND hWnd, LPCWSTR lpText, LPCWSTR lpCaption, UINT uType)
+{
+    if (lpText) {
+        if (wcsstr(lpText, L"exit") || wcsstr(lpText, L"Exit") ||
+            wcsstr(lpText, L"quit") || wcsstr(lpText, L"Quit") ||
+            wcsstr(lpText, L"sure") || wcsstr(lpText, L"Sure")) {
+            Log_Printf("hkMessageBoxW: automatically confirmed exit dialog");
+            return ((uType & MB_YESNO) || (uType & MB_YESNOCANCEL)) ? IDYES : IDOK;
+        }
+    }
+    return oMessageBoxW(hWnd, lpText, lpCaption, uType);
+}
+
 // re5dx9.exe itself. Only its own lookups are redirected - see the header.
 HMODULE g_hGameModule = nullptr;
 
@@ -112,4 +144,20 @@ void Hooks_InstallGetProcAddressHook()
 
     st = MH_EnableHook(pTarget);
     Log_Printf("Hooks_InstallGetProcAddressHook: hook enabled -> %d", static_cast<int>(st));
+
+    HMODULE hUser32 = GetModuleHandleA("user32.dll");
+    if (!hUser32)
+        hUser32 = LoadLibraryA("user32.dll");
+    if (hUser32) {
+        void* pMsgBoxA = reinterpret_cast<void*>(GetProcAddress(hUser32, "MessageBoxA"));
+        if (pMsgBoxA) {
+            MH_CreateHook(pMsgBoxA, reinterpret_cast<void*>(&hkMessageBoxA), reinterpret_cast<void**>(&oMessageBoxA));
+            MH_EnableHook(pMsgBoxA);
+        }
+        void* pMsgBoxW = reinterpret_cast<void*>(GetProcAddress(hUser32, "MessageBoxW"));
+        if (pMsgBoxW) {
+            MH_CreateHook(pMsgBoxW, reinterpret_cast<void*>(&hkMessageBoxW), reinterpret_cast<void**>(&oMessageBoxW));
+            MH_EnableHook(pMsgBoxW);
+        }
+    }
 }

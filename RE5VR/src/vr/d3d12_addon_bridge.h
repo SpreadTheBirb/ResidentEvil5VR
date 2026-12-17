@@ -15,6 +15,7 @@
 #include <d3d11.h>
 #include <dxgiformat.h>
 #include <windows.h>
+#include <cstdint>
 
 struct D3D12AddonBridgeInfo
 {
@@ -62,7 +63,11 @@ bool D3D12AddonBridge_IsActive();
 // present a swapchain image nothing was written into.
 bool D3D12AddonBridge_CopyToEyeSlots(ID3D11DeviceContext* d3d11Context,
     ID3D11Texture2D* leftDst, ID3D11Texture2D* rightDst, UINT eyeWidth, UINT eyeHeight,
-    int* outSlot = nullptr, double maxWaitMs = 0.0, bool* outCopied = nullptr);
+    int* outSlot = nullptr, double maxWaitMs = 0.0, bool* outCopied = nullptr, uint64_t* outPoseId = nullptr);
+
+// Sets the pose ID for the next frame about to be presented
+void D3D12AddonBridge_SetNextFramePoseId(uint64_t poseId);
+uint64_t D3D12AddonBridge_GetSlotPoseId(int slot);
 
 // Which slot the producer most recently published, or -1 if none yet.
 // Called on the game thread at Present to tag the just-finished frame.
@@ -81,6 +86,9 @@ void D3D12AddonBridge_SetDesktopView(bool enabled, int x, int y, int w, int h);
 // Around IDirect3DDevice9::Reset: tells the addon to leave dgVoodoo's
 // swapchain alone while it is rebuilt. Does nothing without the addon.
 void D3D12AddonBridge_NotifyReset(bool resetting);
+void D3D12AddonBridge_SetGammaExponent(float invGamma);
+void D3D12AddonBridge_SetColorAdjust(float exposureEv, float contrast);
+void D3D12AddonBridge_GetColorAdjust(float* outExposureEv, float* outContrast);
 
 // Call every frame before building the VR session; false means "come back next
 // frame". The addon only copies frames while something reads them, and it

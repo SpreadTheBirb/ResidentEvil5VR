@@ -44,6 +44,13 @@ void PoseGuard_Set(const PoseGuardSlot* slots, int count, int jointStride, int r
 // solver whenever it works out a new one. Whose joint, and which.
 void PoseGuard_Hold(unsigned char* joints, int index, const float quat[4]);
 
+// Releases a previously held joint rotation so game animation drives it again.
+void PoseGuard_Release(unsigned char* joints, int index);
+
+// Holds a joint's local translation (3 floats at posOffset, e.g. J0 root height at +0x40).
+void PoseGuard_HoldPos(unsigned char* joints, int index, int posOffset, const float pos[3]);
+void PoseGuard_ReleasePos(unsigned char* joints, int index);
+
 // Stop guarding and give the animation its arm back.
 void PoseGuard_Clear();
 

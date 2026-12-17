@@ -314,6 +314,8 @@ void HeadHideProbe_OnDrawCall(IDirect3DDevice9* pDevice, const char* callType, U
 
 bool HeadHideHook_ShouldSkip(IDirect3DDevice9* pDevice)
 {
+    if (!kUsePermanentHeadParts && !g_skipEnabled)
+        return false;
     // Gated on the F4 near-first-person override so hidden parts (face,
     // hair, etc.) automatically reappear the instant you leave first-
     // person, instead of staying invisible in normal third-person play -

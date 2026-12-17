@@ -8,11 +8,20 @@
 BOOL APIENTRY DllMain(HMODULE hModule, DWORD reason, LPVOID)
 {
     switch (reason) {
-    case DLL_PROCESS_ATTACH:
+    case DLL_PROCESS_ATTACH: {
         DisableThreadLibraryCalls(hModule);
         Log_Init();
         Log_Printf("RE5VR proxy DLL attached (module=%p)", hModule);
         CrashLog_Install();
+
+        char exePath[MAX_PATH] = {};
+        GetModuleFileNameA(NULL, exePath, MAX_PATH);
+        const char* exeName = strrchr(exePath, '\\');
+        exeName = exeName ? exeName + 1 : exePath;
+        if (_stricmp(exeName, "re5dx9.exe") != 0) {
+            RealD3D9_Init();
+            return TRUE;
+        }
 
         // re5dx9.exe statically imports at least one d3d9.dll export
         // (D3DPERF_GetStatus) that the loader/game-startup code calls
@@ -29,6 +38,7 @@ BOOL APIENTRY DllMain(HMODULE hModule, DWORD reason, LPVOID)
         // that lookup regardless of which module it's resolved against.
         Hooks_InstallGetProcAddressHook();
         break;
+    }
     case DLL_PROCESS_DETACH:
         // The arm-sharing socket has a thread of its own, and a thread still
         // running inside a module being unmapped is the kind of crash that

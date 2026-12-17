@@ -106,6 +106,7 @@ void ArmIk_SolvePartnerNow();
 // how long each arm is - and ties each controller's angle to the skeleton's own
 // rest rotation, so pointing does not need an aim to find level first.
 void ArmIk_Calibrate();
+void ArmIk_ResetCalibration();
 
 // When a costume or character change last cleared the T-pose calibration, or 0.
 // The menu turns this into a prompt; clearing it dismisses that prompt.
@@ -153,10 +154,34 @@ bool ArmIk_GetUnitsPerMetre(int hand, float* out);
 // are not being driven.
 bool ArmIk_GetBarrelInController(float out[3]);
 
+enum class ArmIkWeaponGrip {
+    Unknown = 0, // fallback if equipped weapon ID cannot be read
+    None,        // 1-handed non-guns (knives, grenades, mines, bow, stun rod, eggs, empty)
+    Cupped,      // pistols & magnums ONLY
+    Forward,     // SMGs, shotguns, rifles, grenade launcher, RPG, flamethrower ONLY
+    TopHandle,   // Gatling Gun (WP15) ONLY
+};
+
+struct ArmIkWeaponGripInfo {
+    ArmIkWeaponGrip kind = ArmIkWeaponGrip::Unknown;
+    int weaponId = -1;
+    float barrelLenCm = 0.0f;
+    int equippedLoaded = -1;
+    int equippedCapacity = 0;
+    const void* equippedOwner = nullptr;
+};
+
+ArmIkWeaponGripInfo ArmIk_GetWeaponGripInfo();
+
 // Developer, from EndScene: whether anything moved the gun wrist after the
 // solve posed it, which tells a recoil layer overriding us apart from the
 // weapon model's own firing animation.
 void ArmIk_OnEndScene();
+
+// Current downward vertical drop (RE5 units >= 0) applied to the character's hips/spine by
+// lower-body duck/crouch IK. Added back to the neck pivot before stereo_test applies dy so
+// ducking moves the rendered VR eye 1:1 instead of double-dropping.
+float ArmIk_GetCurrentDuckDrop();
 
 // After the arm is posed each frame: puts the weapon's attach transforms back
 // toward where they sit on the hand between shots, letting only the chosen
@@ -216,6 +241,9 @@ void ArmIk_WatchTheReload();
 
 // Lean the upper body by however far your head has moved in the room. Called
 // from the camera rig hook, before the gun is dealt with.
+// Untwist the upper torso/chest so Chris's shoulders are square with his body in VR.
+void ArmIk_UntwistTorso();
+
 void ArmIk_LeanSpine();
 
 // Why the partner's arms are or are not moving. "Nothing arrived" and "it
@@ -269,3 +297,59 @@ struct ArmIkStatus {
     bool handTracked[2];
 };
 bool ArmIk_GetStatus(ArmIkStatus& out);
+
+// Gun laser ray from the active held weapon in the player's hand (2026-11-16):
+bool ArmIk_GetGunLaserRay(const void* character, float outOrig[3], float outDir[3]);
+bool ArmIk_TransformLaserRay(const void* character, const float inOrig[3], const float inDir[3],
+    float outOrig[3], float outDir[3]);
+bool ArmIk_TransformLaserRayEx(const void* character, const float inOrig[3], const float inDir[3],
+    float outOrig[3], float outDir[3], float outBackStart[3]);
+
+// Weapon effects & cartridge ejection alignment (2026-11-16):
+bool ArmIk_IsActiveWeapon(const void* weapon);
+bool ArmIk_IsTargetWeapon(const void* weapon);
+bool ArmIk_TransformWeaponMatrix(const float* inMat, float outMat[16]);
+bool ArmIk_TransformWeaponEffectPos(const void* weapon, const float inPos[4], float outPos[4]);
+bool ArmIk_TransformWeaponEffectMatrix(const void* weapon, const float inMat[16], float outMat[16]);
+bool ArmIk_TransformWeaponEffectArg(const void* weapon, const void* inTransform,
+    float outBuf[16], bool* outIsMat4x4, float* outDeltaCm);
+
+// Latest world-space positions (RE5 units) and speeds (units/sec) of the player's
+// VR-driven left (0) and right (1) hands, for Havok loose-object push spheres.
+bool ArmIk_GetHandWorldPositions(float outPos[2][3], float outSpeed[2], bool outValid[2]);
+
+struct ArmIkPushGeometry {
+    bool handValid[2];       // 0 = left, 1 = right
+    float handPos[2][3];     // RE5 world units (palm center)
+    float handVel[2][3];     // RE5 world units/sec
+    bool handRotValid[2];    // 0 = left, 1 = right
+    float handRot[2][9];     // row-major 3x3 world wrist rotation
+    bool gunValid;           // true when player holds an active weapon
+    int gunHandIdx;          // 0 = left, 1 = right
+    float gunStart[3];       // RE5 world units (gun wrist/grip)
+    float gunEnd[3];         // RE5 world units (muzzle/tip)
+    float gunStartVel[3];    // RE5 world units/sec
+    float gunEndVel[3];      // RE5 world units/sec
+};
+bool ArmIk_GetPushGeometry(ArmIkPushGeometry& out);
+
+// World-space pose (RE5 units) of a shotgun shell held in the off-hand fingers/palm.
+// outAxis points from brass base to red crimped tip; outUp/outRight form an orthonormal right-handed frame.
+bool ArmIk_GetOffHandShellPose(float outCenter[3], float outAxis[3], float outUp[3], float outRight[3], float* outUpm);
+
+// Returns the local player's currently equipped weapon unit (uWeapon*) if valid,
+// otherwise the local player's character unit (uPlayer*), or nullptr if unavailable.
+void* ArmIk_GetLocalPlayerWeaponOrChar();
+// Returns true and populates local player unit (uPlayer*), equipped weapon unit (uWeapon*),
+// and weapon ID when the local player has an active weapon in hand and is not attacked/3rd-person.
+bool ArmIk_GetLocalPlayerAndWeapon(void** outPlayer, void** outWeapon, int* outWeaponId = nullptr);
+
+// True when the off-hand palm or fingertip is within maxDistCm of the active weapon's
+// laser emitter (bone 0x64). Used to toggle the tactical laser with the off-hand trigger.
+bool ArmIk_IsOffHandTouchingWeaponLaser(float maxDistCm = 11.0f, float* outDistCm = nullptr);
+
+// Checks whether RE5 currently has an active contextual melee prompt (X) on a stunned
+// enemy for the local player AND whether the player's gun hand or weapon barrel is
+// physically colliding with that stunned enemy in 3D world space. Read-only.
+bool ArmIk_CheckGunMeleeHit(bool gunIsLeft, float* outDistCm = nullptr, int* outMesId = nullptr);
+

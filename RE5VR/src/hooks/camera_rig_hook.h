@@ -1,5 +1,7 @@
 #pragma once
 
+#include <cstddef>
+
 // Phase 4: forces RE5's camera-rig structs (Horizontal/Vertical Distance,
 // Distance, Horizontal/Vertical Adjustment, Angle, Field of View) to a
 // fixed set of values every frame, collapsing the over-the-shoulder rig
@@ -48,6 +50,21 @@ void CameraRigHook_OnEndScene();
 // third-person play.
 bool CameraRigHook_IsEnabled();
 
+bool CameraRigHook_IsVrAimHeld();
+
+// Reads the active cPlAction DTI name on a uPlayer object (e.g. "cPlAction_pl_act_wait").
+bool CameraRigHook_GetPlayerActionName(const unsigned char* character, char* out, size_t outSize);
+// True while the player is taking damage, grabbed, held, staggered, or dying.
+bool CameraRigHook_IsPlayerAttacked(const unsigned char* character);
+bool CameraRigHook_IsCurrentPlayerAttacked();
+bool CameraRigHook_IsDeathSequenceActive();
+// True while the player is executing an item pickup / drop / hand-to-partner animation.
+bool CameraRigHook_IsPlayerInPickupAction(const unsigned char* character);
+bool CameraRigHook_IsCurrentPlayerInPickupAction();
+// True while the player is in an action that should temporarily yield to 3rd-person camera & animation.
+bool CameraRigHook_IsThirdPersonAction(const unsigned char* character);
+bool CameraRigHook_IsCurrentPlayerInThirdPersonAction();
+
 // Copies out the struct bases a live hook hit recorded within the last
 // 250ms (see the lifetime notes in camera_rig_hook.cpp). Returns the count.
 // Only valid right now - never keep these across frames.
@@ -80,9 +97,44 @@ void CameraRigHook_GetRunLead(float out[3]);
 // inside the game's own update.
 void CameraRigHook_OnPresent();
 
+// Publishes the byte ranges [joints, joints + bytes) for player (slot 0) and
+// partner (slot 1) skeletons so the per-joint PoseDone hook can reject NPC
+// and prop joints in a few register compares before fxsave/fxrstor.
+void CameraRigHook_SetPoseFastRanges(const void* joints0, size_t bytes0, const void* joints1, size_t bytes1);
+
 // True while the OpenXR session is delivering frames (polled from the
 // render thread every 100 ms). Safe to call from any thread.
 bool CameraRigHook_IsVrActive();
+
+// Signal roomscale capsule tracking to re-anchor cleanly on next tick
+void CameraRigHook_RecenterRoomscale();
+
+// True while 6DOF roomscale world XZ tracking is live (false in cutscenes,
+// ladders, vaults, attacks, or 3rd-person actions). Returns the player's
+// physical roomscale XZ even when Havok holds the collision capsule back.
+bool CameraRigHook_GetRoomscaleWorldXZ(float* outX, float* outZ);
+
+// Publishes the active uShadow instance and its normalized world light direction
+// (read from uShadow + 0x100) for the current shadow pass so BuildShadowCascadeView
+// keeps |dot(shadowDir, lightDir)| bounded away from 1.0 (avoiding LiSPSM poles).
+void CameraRigHook_SetActiveShadowLight(void* shadowObj, const float lightDir[3]);
+// Starts a new uShadow::draw epoch and updates active shadow state atomically so
+// BuildShadowCascadeView never tears its cache mid-pass under RenderingThread=ON.
+void CameraRigHook_BeginShadowDraw(void* shadowObj, const float lightDir[3]);
+void CameraRigHook_EndShadowDraw();
+
+// The heading the VR view, the hands and the walking direction are measured
+// from while the body follows the head, in the body's own degrees (the ones
+// BodyFacingDegrees reports; turning right lowers it). False when it is not in
+// use - the setting is off, the gun is not the only thing driving, or the game
+// has the camera - and callers then use the game's camera and the body's real
+// facing as they always did.
+bool CameraRigHook_GetPlayspaceYawDeg(float* outDeg);
+// True while the body is following the head, which is when the right stick
+// belongs to the playspace and not to the game.
+bool CameraRigHook_BodyFollowActive();
+// The right stick's turn, -1..1 (right is positive), for the playspace heading.
+void CameraRigHook_SetLookTurn(float x);
 
 // True while the game has taken the camera away from us: a cutscene, a vault,
 // a stomp, a scripted action. The same signal the head watchdog runs on - the
@@ -91,6 +143,7 @@ bool CameraRigHook_IsVrActive();
 // game's own cameras, and a cutscene has to be skippable by a controller that
 // has no Start button of its own.
 bool CameraRigHook_InScriptedCamera();
+bool CameraRigHook_GameIsDrivingCamera();
 
 // Throw away which joints the arms are and find them again. For when the
 // numbers coming off them stop making sense, which means they are not the
@@ -209,7 +262,7 @@ struct CameraRigSettings {
     bool vrEyeOnNeck = true;
     float vrEyeAboveNeck = 20.0f; // units above the neck bone, about 23 cm
     bool vrMatchCullFov = true;        // VR: cull with the headset's own FOV
-    float vrCullMarginPct = 15.0f;     // VR: extra culling angle on top of the headset's FOV
+    float vrCullMarginPct = 25.0f;     // VR: extra culling angle on top of the headset's FOV
     float vrCullTurnLookaheadMs = 0.0f; // VR: widen culling by how far the head turns in this long (developer)
     // Off for now (2026-09-18): it causes more trouble than it solves while the
     // arm work is in flight, and wants debugging on its own rather than as a
@@ -247,6 +300,14 @@ struct CameraRigSettings {
     // actually aim it. Off by default because it changes how those weapons
     // handle on a flat screen too.
     bool scopeThirdPerson = false;
+    // Automatically yield to 3rd-person camera & native animations during enabled actions.
+    bool thirdPersonActions = false;
+    bool tpActionSequences = true;
+    bool tpLadders = true;
+    bool tpPickups = true;
+    bool tpJumping = true;
+    bool tpDoorsAndChests = false;
+    bool tpKnockdown = false;
     // Developer: how an aim-walk step is committed so a co-op partner sees it.
     // An AimWalkCommit, kept as an int. See the enum in camera_rig_hook.cpp -
     // this was a bool, and being a bool is why the co-op fault has gone
@@ -275,6 +336,7 @@ struct CameraRigSettings {
     // judge your own legs from inside your own head: to see whether the walk
     // animation plays or the character slides, you have to watch from outside.
     bool aimWalkThirdPerson = false;
+    bool vrThirdPersonHeadAim = true;
     float flatFovDeg = 90.0f;
     float flatEyeUp = 0.9f, flatEyeAhead = -0.4f;
     float vrEyeUp = 1.0f, vrEyeAhead = 0.2f;
@@ -282,6 +344,8 @@ struct CameraRigSettings {
 CameraRigSettings CameraRigHook_GetSettings();
 void CameraRigHook_ApplySettings(const CameraRigSettings& s);
 void CameraRigHook_SetFirstPerson(bool on);
+bool CameraRigHook_IsThirdPersonHeadAiming();
+bool CameraRigHook_IsScopedSniperAiming();
 
 struct CameraRigStatus {
     int player = 0;             // 0 not identified yet, 1 Chris, 2 Sheva, 3 someone else
@@ -291,3 +355,6 @@ struct CameraRigStatus {
     unsigned long headCutaways = 0, watchdogRestores = 0, flickerLockouts = 0;
 };
 void CameraRigHook_GetStatus(CameraRigStatus& out);
+
+void CameraRigHook_StartGunMeleeFirstPerson(unsigned long long holdMs);
+bool CameraRigHook_IsGunMeleeFirstPersonActive();

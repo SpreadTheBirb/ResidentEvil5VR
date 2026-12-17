@@ -212,11 +212,15 @@ void SnapshotCharacters(int index)
 
 void FadeProbe_OnSetVertexShaderConstantF(UINT startRegister, const float* data, UINT vector4fCount)
 {
+    if (g_capFile == INVALID_HANDLE_VALUE)
+        return;
     CopyConstants(g_vs, kVsRegs, startRegister, data, vector4fCount);
 }
 
 void FadeProbe_OnSetPixelShaderConstantF(UINT startRegister, const float* data, UINT vector4fCount)
 {
+    if (g_capFile == INVALID_HANDLE_VALUE)
+        return;
     CopyConstants(g_ps, kPsRegs, startRegister, data, vector4fCount);
 }
 

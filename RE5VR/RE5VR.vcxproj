@@ -16,7 +16,7 @@
     <ProjectGuid>{6C2C8D3E-4B7A-4E1B-9A2F-1A8E7B5C9D01}</ProjectGuid>
     <Keyword>Win32Proj</Keyword>
     <RootNamespace>RE5VR</RootNamespace>
-    <WindowsTargetPlatformVersion>10.0.26100.0</WindowsTargetPlatformVersion>
+    <WindowsTargetPlatformVersion>10.0.22621.0</WindowsTargetPlatformVersion>
   </PropertyGroup>
 
   <Import Project="$(VCTargetsPath)\Microsoft.Cpp.Default.props" />
@@ -25,7 +25,7 @@
     <ConfigurationType>DynamicLibrary</ConfigurationType>
     <UseDebugLibraries Condition="'$(Configuration)'=='Debug'">true</UseDebugLibraries>
     <UseDebugLibraries Condition="'$(Configuration)'=='Release'">false</UseDebugLibraries>
-    <PlatformToolset>v145</PlatformToolset>
+    <PlatformToolset>v143</PlatformToolset>
     <CharacterSet>MultiByte</CharacterSet>
     <!-- OFF (2026-09-29). This project is full of naked asm stubs and globals
          that only inline assembly ever reads - trampolines, g_killDelta,
@@ -125,6 +125,7 @@
     <ClCompile Include="src\hooks\filter_patch.cpp" />
     <ClCompile Include="src\hooks\hud_probe.cpp" />
     <ClCompile Include="src\hooks\culling_patch.cpp" />
+    <ClCompile Include="src\hooks\partner_collision_patch.cpp" />
     <ClCompile Include="src\hooks\query_probe.cpp" />
     <ClCompile Include="src\render\bone_palette.cpp" />
     <ClCompile Include="src\render\stereo_test.cpp" />
@@ -177,6 +178,7 @@
     <ClInclude Include="srchooks	remor_patch.h" />
     <ClInclude Include="src\hooks\hud_probe.h" />
     <ClInclude Include="src\hooks\culling_patch.h" />
+    <ClInclude Include="src\hooks\partner_collision_patch.h" />
     <ClInclude Include="src\hooks\query_probe.h" />
     <ClInclude Include="src\render\bone_palette.h" />
     <ClInclude Include="src\render\stereo_test.h" />

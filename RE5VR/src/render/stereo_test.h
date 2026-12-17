@@ -32,9 +32,18 @@ void StereoTest_Install(IDirect3DDevice9* pDevice);
 // toggle hotkey.
 void StereoTest_OnEndScene(IDirect3DDevice9* pDevice);
 
+// Call right before IDirect3DDevice9::Present: tells the D3D12 addon which
+// pose ID this frame was rendered with so it can stamp it atomically with the copy.
+void StereoTest_PrePresent();
+
+// Call immediately after IDirect3DDevice9::Present returns so the bridge can
+// stamp the just-presented frame's pose before waiting on the next XR frame tick.
+void StereoTest_NotePresented();
+
 // Call right after every IDirect3DDevice9::Present: latches the head pose
 // that every draw of the next frame will use.
 void StereoTest_OnPresent();
+unsigned StereoTest_GetPresentCount();
 
 // Hold the camera matrix to a human turning speed, in place, before anything
 // downstream sees it. Called from the shader constant hook for register 0,
@@ -47,11 +56,23 @@ void StereoTest_LimitCameraTurn(float m[16]);
 // pass straight through to a single normal draw.
 void StereoTest_SetSuppressed(bool suppressed);
 
+// Render VR-only 3D overlays (e.g. a shotgun shell held in the off-hand) directly
+// onto the backbuffer in both eye views right before Present / ComposeTheatre.
+void StereoTest_DrawOverlays(IDirect3DDevice9* pDevice);
+bool StereoTest_IsOverlayDrawing();
+
 // Directly forces dual-rendering on/off, bypassing the F8 hotkey. Used by
 // openvr_bridge.cpp so turning on VR mode (F7) also turns on the
 // underlying stereo rendering, since there's nothing to submit to the
 // headset otherwise.
 void StereoTest_SetEnabled(bool enabled);
+
+// Reset the anchored orientation of the theatre screen so it hangs directly in front of the new heading.
+void StereoTest_RecenterTheatre();
+
+// Hold 2D Theatre mode on (used by Flat Vanilla while an OpenXR session is active
+// so Steam Frame controllers keep working as an Xbox gamepad and L3+R3 opens the menu).
+void StereoTest_SetForceTheatre(bool on);
 
 // The real backbuffer aspect (width / height), or 16:9 before the first
 // frame has been seen. Authoritative, unlike inferring it from whatever
@@ -65,8 +86,24 @@ float StereoTest_GetBackbufferAspect();
 // snap back as they reconverge.
 bool StereoTest_GetLatchedHeadForward(float out[3]);
 
-// The pose id of that latch (0 if none).
+// World-space eye forward direction computed by BeginStereoDraw for the
+// active frame. Used by shadow cascades so shadows track head turns
+// instantaneously without waiting for the game camera to catch up.
+bool StereoTest_GetLiveHmdWorldForward(float out[3]);
+
+// Pose id of that latch (0 if none).
 unsigned long long StereoTest_GetLatchedPoseId();
+
+// Returns the eye views / hand pose latched for the active rendered frame at
+// StereoTest_OnPresent() so body-follow and arm IK stay lock-stepped with the stereo pass.
+struct XRBridgeEyeView;
+bool StereoTest_GetFrameEyeViews(XRBridgeEyeView& left, XRBridgeEyeView& right);
+bool StereoTest_GetFrameHandPose(int hand, float outPosMeters[3], float outRot[9]);
+
+// 6DOF head-lean delta in camera axes (right, up, forward in game units) for
+// VR Third-Person mode, applied natively to RE5's game camera rig so Z-prepass,
+// shadows, and color pass stay 100% locked with zero flickering.
+bool StereoTest_GetThirdPersonLean(float out[3]);
 
 // How the picture turns with the head. See g_pictureTurnMode for what each one
 // does and why it exists; camera_rig_hook reads these to decide whether to
@@ -89,7 +126,7 @@ struct StereoSettings {
     float fovWiden = 1.0f;
     bool monoSmallTargets = true;      // the light-leak fix
     bool compensateHeadFollow = false; // developer (superseded by pictureTurnMode)
-    int pictureTurnMode = 3;           // test: see the kPictureTurnMode values above
+    int pictureTurnMode = 4;           // kPictureTurnModeCompositorOnly (1:1 native VR)
     float hudDistanceMeters = 2.0f;
     float hudScale = 0.67f;
     bool theatre = true;             // menus and cutscenes play on a flat screen
@@ -98,13 +135,25 @@ struct StereoSettings {
     float theatreScale = 0.95f;
     bool headPositionTracking = false; // lean and peek: your head's real movement moves the view
     float leanScale = 1.0f;            // how far the game moves for how far you do
+    bool verticalStepSmooth = false;   // One-Euro vertical smoothing on relY (off = 1:1)
     float nearPlaneUnits = 0.0f;       // 0 = the game's own; larger clips your own body away
 };
+
+// Symmetrically retrieves the current roomscale lean data:
+// leanWorld: displacement vector in game world space (cm)
+// outRoomDx, outRoomDz: physical head displacement in tracking space (game units, 100/m)
+// outRight, outForward: the basis axes used to project room displacement into world space
+bool StereoTest_GetLeanData(float leanWorld[3], float* outRoomDx, float* outRoomDz, float outRight[3], float outForward[3]);
+
 
 // How close something can get to the eye before it is clipped away, in game
 // units, or 0 for the game's own. Read by the flat-screen path in
 // constant_probe.cpp as well as by the stereo matrices here.
 float StereoTest_GetNearPlaneUnits();
+
+// Ratio of default half-separation (2.75) to current half-separation.
+// 1.0 = 100% normal size. 0.85 = 85% world scale.
+float StereoTest_GetWorldScale();
 
 // Takes where your head is now as the new centre for leaning. Call when the
 // player asks to recentre, or when leaning is switched on.
@@ -115,6 +164,15 @@ void StereoTest_RecentreLean();
 // move by it too, which is the difference between leaning the camera and
 // leaning the man. False when leaning is off or no reference has been taken.
 bool StereoTest_GetLeanWorld(float out[3]);
+
+// World-space offset added on top of bodyEye to reach the rendered VR eye midpoint
+// (eye-to-neck orbit + vertical lean when roomscale capsule is active, or full lean
+// when roomStep is disabled). Keeps arm IK anchored to the exact rendered eyes.
+bool StereoTest_GetEyeShiftWorld(float out[3]);
+
+// Advances the room reference by the player's physical capsule movement in game units,
+// so that moving the character capsule in the world does not double-translate the camera.
+void StereoTest_AdvanceRoomReference(float worldDx, float worldDz);
 
 // How far your character still has to walk to stand where you are standing,
 // in metres, along the view's own right and forward. This is what is left of
@@ -172,3 +230,4 @@ void StereoTest_ComposeTheatre(IDirect3DDevice9* pDevice);
 // whether it is being held. F10, or the button in the menu.
 void StereoTest_ToggleTheatre();
 bool StereoTest_TheatreHeld();
+bool StereoTest_IsInTheatre();

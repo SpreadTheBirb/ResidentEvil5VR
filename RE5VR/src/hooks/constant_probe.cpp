@@ -1,9 +1,10 @@
 #include "constant_probe.h"
+#include "d3d9_hooks.h"
 #include "camera_rig_hook.h"
 #include "fade_probe.h"
 #include "../render/stereo_test.h"
 #include "../render/bone_palette.h"
-#include "../render/bone_palette.h"
+#include "../util/build_config.h"
 #include "../util/log.h"
 
 #include <MinHook.h>
@@ -55,6 +56,8 @@ constexpr float kOffsetTestAmount = 800.0f;
 // instead of drifting off of its own previous override.
 float g_cachedCameraMatrix[16] = {};
 bool g_haveCachedCameraMatrix = false;
+float g_cachedVsC1[4] = {};
+bool g_haveCachedVsC1 = false;
 
 // Where the camera matrix (c0-c3) is uploaded FROM (2026-09-11, culling
 // hunt). Forcing the model sphere test and every occlusion query visible
@@ -221,28 +224,10 @@ HRESULT WINAPI hkSetVertexShaderConstantF(IDirect3DDevice9* This, UINT StartRegi
 {
     FadeProbe_OnSetVertexShaderConstantF(StartRegister, pConstantData, Vector4fCount);
 
+#if RE5VR_DIAGNOSTICS
     if (StartRegister == 23 && pConstantData && Vector4fCount >= 3 && Vector4fCount % 3 == 0) {
         g_tableJustUploaded = Vector4fCount / 3;
         g_tableHadNaN = LooksHidden(pConstantData, Vector4fCount);
-
-        // AND OUT AGAIN, WITH PROOF (2026-09-28).
-        //
-        // Wiring BonePalette_Filter in for one build was worth it for the
-        // one line it printed:
-        //
-        //   a table of 28 bone(s). Your joints run 5189 157 -3891 ...
-        //     entry 0 translation 2321.8 -71.1 -3392.1
-        //
-        // Nearly three thousand units apart. The palette holds skinning
-        // matrices - inverse bind times world - so their translations are
-        // not world positions and cannot be matched against joints at all.
-        // It hid 676 entries out of 47,000 by coincidence, which is exactly
-        // what "arms isn\x27t collapsing where we want" looks like.
-        //
-        // That is why the module was never called. It is not a wiring
-        // oversight, it is an approach that cannot work, and the hiding
-        // belongs back in the skeleton where the hierarchy is known. See
-        // hooks/arm_ik.cpp: collapse, not NaN.
     }
 
     // Anything big enough to be a skinning table. A camera matrix is four
@@ -259,6 +244,7 @@ HRESULT WINAPI hkSetVertexShaderConstantF(IDirect3DDevice9* This, UINT StartRegi
             }
         }
     }
+#endif
 
     // The poke. Zeroes a range of registers on their way to the shader, on
     // every model that uses them - so a bone hidden this way goes missing on
@@ -291,6 +277,10 @@ HRESULT WINAPI hkSetVertexShaderConstantF(IDirect3DDevice9* This, UINT StartRegi
         std::memcpy(g_cachedCameraMatrix, pConstantData, sizeof(g_cachedCameraMatrix));
         g_haveCachedCameraMatrix = true;
         RecordCameraMatrixSource(pConstantData);
+    }
+    if (pConstantData && StartRegister <= 1 && StartRegister + Vector4fCount > 1) {
+        std::memcpy(g_cachedVsC1, pConstantData + (1 - StartRegister) * 4, sizeof(g_cachedVsC1));
+        g_haveCachedVsC1 = true;
     }
 
     if (g_framesRemainingInCapture > 0 && Vector4fCount == 4 && StartRegister < g_tallyF.size() && pConstantData) {
@@ -427,7 +417,7 @@ void ConstantProbe_Install(IDirect3DDevice9* pDevice)
             Log_Printf("ConstantProbe_Install: MH_CreateHook(%s) failed -> %d", spec.name, static_cast<int>(st));
             continue;
         }
-        st = MH_EnableHook(pTarget);
+        st = Hooks_IsBatchHookInstall() ? MH_QueueEnableHook(pTarget) : MH_EnableHook(pTarget);
         Log_Printf("ConstantProbe_Install: %s hook enabled -> %d", spec.name, static_cast<int>(st));
     }
 }
@@ -514,6 +504,14 @@ bool ConstantProbe_GetCachedCameraMatrix(float out[16])
     if (!g_haveCachedCameraMatrix)
         return false;
     std::memcpy(out, g_cachedCameraMatrix, sizeof(g_cachedCameraMatrix));
+    return true;
+}
+
+bool ConstantProbe_GetCachedVsC1(float out[4])
+{
+    if (!g_haveCachedVsC1 || !out)
+        return false;
+    std::memcpy(out, g_cachedVsC1, sizeof(g_cachedVsC1));
     return true;
 }
 

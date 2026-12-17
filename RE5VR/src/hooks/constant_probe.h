@@ -64,6 +64,9 @@ void ConstantProbe_OnEndScene();
 // state. Returns false if none has been observed yet.
 bool ConstantProbe_GetCachedCameraMatrix(float out[16]);
 
+// Returns the most recently uploaded vertex shader constant c1 (4 floats).
+bool ConstantProbe_GetCachedVsC1(float out[4]);
+
 // The addresses the game uploads its camera matrix (c0-c3) from, most-used
 // first, with upload counts since startup. Returns how many were written.
 // Render thread only.

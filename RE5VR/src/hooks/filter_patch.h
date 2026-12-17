@@ -10,3 +10,13 @@ void FilterPatch_OnEndScene();
 bool FilterPatch_IsAvailable();
 bool FilterPatch_IsFilterRemoved();
 void FilterPatch_SetFilterRemoved(bool removed);
+
+// RE5's heat haze / mirage / desert volume-noise shimmer passes on/off.
+// Default: removed (off in VR, where screen-space refraction causes double-vision ghosting).
+bool FilterPatch_IsHazeAvailable();
+bool FilterPatch_IsHazeRemoved();
+void FilterPatch_SetHazeRemoved(bool removed);
+
+// Pre-rendered movie playback (uMovie::draw) and in-engine cutscene letterbox bars (uCinemaScope::draw).
+bool FilterPatch_IsMoviePlaying();
+bool FilterPatch_IsCinemaScopeActive();

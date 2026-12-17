@@ -1,7 +1,9 @@
 #include "input_block.h"
 #include "../util/log.h"
 #include "../vr/xr_input.h"
+#include "../hooks/d3d9_hooks.h"
 #include "../hooks/camera_rig_hook.h"
+#include "../render/stereo_test.h"
 
 #define DIRECTINPUT_VERSION 0x0800
 #include <dinput.h>
@@ -32,6 +34,8 @@ SRWLOCK g_mouseLock = SRWLOCK_INIT;
 long g_mouseDx = 0, g_mouseDy = 0, g_mouseWheel = 0;
 bool g_mouseButtons[3] = {};
 std::atomic<ULONGLONG> g_lastDiMouseMs{ 0 };
+std::atomic<bool> g_disableGameMouse{ true };
+
 // Raw view of the game's mouse reads, for the menu's once-a-second input log:
 // if the pointer is dead or pinned, these say whether the data is empty, in
 // a format we don't expect (a custom data format moves the offsets), or
@@ -261,7 +265,7 @@ HRESULT FilterDeviceState(IDirectInputDevice8A* dev, DWORD cb, LPVOID data, HRES
             bool used = m->lX != 0 || m->lY != 0 || m->lZ != 0;
             for (int i = 0; i < buttons && !used; ++i)
                 used = (m->rgbButtons[i] & 0x80) != 0;
-            if (used)
+            if (used && !g_disableGameMouse.load(std::memory_order_relaxed))
                 g_lastKbmInputMs.store(GetTickCount64(), std::memory_order_relaxed);
         }
     }
@@ -278,6 +282,22 @@ HRESULT FilterDeviceState(IDirectInputDevice8A* dev, DWORD cb, LPVOID data, HRES
         if (g_blocking.load(std::memory_order_relaxed)) {
             CollectMouse(m->lX, m->lY, m->lZ, m->rgbButtons, buttons);
             std::memset(data, 0, cb);
+        } else if (g_disableGameMouse.load(std::memory_order_relaxed)) {
+            m->lX = 0;
+            m->lY = 0;
+            m->lZ = 0;
+            std::memset(m->rgbButtons, 0, buttons);
+            long aimDx = 0, aimDy = 0;
+            if (MouseAimMode() && CameraRigHook_TakeAimMouse(&aimDx, &aimDy)) {
+                m->lX += aimDx;
+                m->lY += aimDy;
+            }
+            if (MouseAimMode()) {
+                if (MotionKeyDown(VK_LBUTTON) || MotionKeyDown(VK_SPACE) || MotionKeyDown(VK_RETURN))
+                    m->rgbButtons[0] = 0x80;
+                if (MotionKeyDown(VK_RBUTTON))
+                    m->rgbButtons[1] = 0x80;
+            }
         } else {
             ApplyMask(m->rgbButtons, g_mouseMask, buttons, g_captureMouseMask);
             // 3DOF aiming rides in here (2026-09-16). The stick could never be
@@ -295,7 +315,7 @@ HRESULT FilterDeviceState(IDirectInputDevice8A* dev, DWORD cb, LPVOID data, HRES
             // The clicks that go with it: aim is the right button in this
             // mode, fire the left.
             if (MouseAimMode()) {
-                if (MotionKeyDown(VK_LBUTTON))
+                if (MotionKeyDown(VK_LBUTTON) || MotionKeyDown(VK_SPACE) || MotionKeyDown(VK_RETURN))
                     m->rgbButtons[0] = 0x80;
                 if (MotionKeyDown(VK_RBUTTON))
                     m->rgbButtons[1] = 0x80;
@@ -305,33 +325,39 @@ HRESULT FilterDeviceState(IDirectInputDevice8A* dev, DWORD cb, LPVOID data, HRES
         // A mouse read in a format we don't parse: still hide it from the game.
         g_dbgStateCb.store(static_cast<long>(cb), std::memory_order_relaxed);
         g_dbgStateCalls.fetch_add(1, std::memory_order_relaxed);
-        if (g_blocking.load(std::memory_order_relaxed))
+        if (g_blocking.load(std::memory_order_relaxed) || g_disableGameMouse.load(std::memory_order_relaxed))
             std::memset(data, 0, cb);
     } else if (kind == DI8DEVTYPE_KEYBOARD && cb == 256) {
         if (g_blocking.load(std::memory_order_relaxed)) {
             std::memset(data, 0, cb);
         } else {
             ApplyMask(static_cast<BYTE*>(data), g_keyMask, 256, g_captureKeyMask);
-            // The controllers as keys, for mouse mode (2026-09-16). RE5 reads
-            // movement through DirectInput, not the Win32 key calls, so
-            // answering only those left WASD dead while aiming and turning
-            // worked: "you can't move".
+            struct KeyMap {
+                int vk;
+                BYTE dik;
+            };
             if (MouseAimMode()) {
-                struct KeyMap {
-                    int vk;
-                    BYTE dik;
+                static const KeyMap kActionKeys[] = {
+                    { VK_SPACE, 0x39 },
+                    { VK_RETURN, 0x1C },
+                    { VK_ESCAPE, 0x01 },
                 };
-                static const KeyMap kKeys[] = {
+                auto* keys = static_cast<BYTE*>(data);
+                for (const KeyMap& k : kActionKeys) {
+                    if (MotionKeyDown(k.vk))
+                        keys[k.dik] = 0x80;
+                }
+            }
+            if (MouseAimMode()) {
+                static const KeyMap kMoveKeys[] = {
                     { 'W', 0x11 },
                     { 'A', 0x1E },
                     { 'S', 0x1F },
                     { 'D', 0x20 },
                     { 'R', 0x13 },
-                    { VK_SPACE, 0x39 },
-                    { VK_ESCAPE, 0x01 },
                 };
                 auto* keys = static_cast<BYTE*>(data);
-                for (const KeyMap& k : kKeys) {
+                for (const KeyMap& k : kMoveKeys) {
                     if (MotionKeyDown(k.vk))
                         keys[k.dik] = 0x80;
                 }
@@ -352,9 +378,16 @@ HRESULT FilterDeviceState(IDirectInputDevice8A* dev, DWORD cb, LPVOID data, HRES
 
 HRESULT FilterDeviceData(IDirectInputDevice8A* dev, LPDIDEVICEOBJECTDATA items, LPDWORD count, DWORD flags, HRESULT hr)
 {
-    if (FAILED(hr) || !count || !items || (flags & DIGDD_PEEK) || !g_blocking.load(std::memory_order_relaxed))
+    if (FAILED(hr) || !count || !items || (flags & DIGDD_PEEK))
         return hr;
     const BYTE kind = KindOf(dev);
+    if (!g_blocking.load(std::memory_order_relaxed)) {
+        if (kind == DI8DEVTYPE_MOUSE && g_disableGameMouse.load(std::memory_order_relaxed)) {
+            *count = 0;
+            return hr;
+        }
+        return hr;
+    }
     (kind == DI8DEVTYPE_MOUSE ? g_diMouseReads : kind == DI8DEVTYPE_KEYBOARD ? g_diKeyboardReads : g_diOtherReads)
         .fetch_add(1, std::memory_order_relaxed);
     // Any device: the game gets an empty buffer while the menu is open. Pads
@@ -456,14 +489,14 @@ void HookDeviceVtable(void* device, const char* what)
     if (!stateDone) {
         stState = MH_CreateHook(vt[9], reinterpret_cast<void*>(kStateDetours[free]), reinterpret_cast<void**>(&oState[free]));
         if (stState == MH_OK)
-            stState = MH_EnableHook(vt[9]);
+            stState = Hooks_IsBatchHookInstall() ? MH_QueueEnableHook(vt[9]) : MH_EnableHook(vt[9]);
         if (stState == MH_OK)
             g_diSlots[free].stateTarget = vt[9];
     }
     if (!dataDone) {
         stData = MH_CreateHook(vt[10], reinterpret_cast<void*>(kDataDetours[free]), reinterpret_cast<void**>(&oData[free]));
         if (stData == MH_OK)
-            stData = MH_EnableHook(vt[10]);
+            stData = Hooks_IsBatchHookInstall() ? MH_QueueEnableHook(vt[10]) : MH_EnableHook(vt[10]);
         if (stData == MH_OK)
             g_diSlots[free].dataTarget = vt[10];
     }
@@ -623,11 +656,13 @@ bool MotionKeyDown(int vk)
     case 'D':
         return vr.sThumbLX > kStick;
     case VK_SPACE:
-        return (vr.wButtons & XINPUT_GAMEPAD_A) != 0;
+        return (vr.wButtons & (XINPUT_GAMEPAD_A | XINPUT_GAMEPAD_X)) != 0;
+    case VK_RETURN:
+        return (vr.wButtons & (XINPUT_GAMEPAD_A | XINPUT_GAMEPAD_START)) != 0;
     case 'R':
-        return (vr.wButtons & XINPUT_GAMEPAD_B) != 0;
+        return (vr.wButtons & (XINPUT_GAMEPAD_B | XINPUT_GAMEPAD_X)) != 0;
     case VK_ESCAPE:
-        return (vr.wButtons & XINPUT_GAMEPAD_START) != 0;
+        return (vr.wButtons & (XINPUT_GAMEPAD_START | XINPUT_GAMEPAD_BACK)) != 0;
     default:
         return false;
     }
@@ -651,6 +686,8 @@ bool MotionKeyDown(int vk)
 // coming-back is noticed - they are simply not shown to the game.
 bool MotionPadIsTheActiveDevice()
 {
+    if (XrInput_GetSettings().enabled)
+        return true;
     const unsigned long long motion = g_lastMotionInputMs.load(std::memory_order_relaxed);
     const unsigned long long kbm = g_lastKbmInputMs.load(std::memory_order_relaxed);
     if (!kbm)
@@ -694,7 +731,12 @@ bool MergeMotionPad(XINPUT_GAMEPAD& g)
     g.sThumbLX = add(g.sThumbLX, vr.sThumbLX);
     g.sThumbLY = add(g.sThumbLY, vr.sThumbLY);
     g.sThumbRX = add(g.sThumbRX, vr.sThumbRX);
-    g.sThumbRY = add(g.sThumbRY, vr.sThumbRY);
+    if (StereoTest_IsEnabled()) {
+        // In VR, the headset controls pitch directly. Never let stick tilt the camera pitch.
+        g.sThumbRY = 0;
+    } else {
+        g.sThumbRY = add(g.sThumbRY, vr.sThumbRY);
+    }
 
     // 3DOF aiming: the servo's push, so the gun's pitch catches up with where
     // the controller points. It replaces the stick rather than adding to it,
@@ -708,7 +750,9 @@ bool MergeMotionPad(XINPUT_GAMEPAD& g)
     float aimX = 0.0f, aimY = 0.0f;
     if (CameraRigHook_GetAimStick(&aimX, &aimY)) {
         g.sThumbRX = add(g.sThumbRX, static_cast<SHORT>(aimX * 32767.0f));
-        g.sThumbRY = add(g.sThumbRY, static_cast<SHORT>(aimY * 32767.0f));
+        if (!StereoTest_IsEnabled()) {
+            g.sThumbRY = add(g.sThumbRY, static_cast<SHORT>(aimY * 32767.0f));
+        }
     }
 
     // A briefly also meant Start while the game held the camera, to make
@@ -784,8 +828,21 @@ DWORD WINAPI hkXInputGetState(DWORD index, XINPUT_STATE* state)
     if (r != ERROR_SUCCESS || !state || index >= XUSER_MAX_COUNT)
         return r;
     XINPUT_GAMEPAD& g = state->Gamepad;
-    if (index == 0)
-        MergeMotionPad(g);
+    if (index == 0) {
+        const XINPUT_GAMEPAD before = g;
+        if (MergeMotionPad(g)) {
+            static DWORD s_mergePacket = 0;
+            static XINPUT_GAMEPAD s_prevMerged = {};
+            if (std::memcmp(&g, &before, sizeof(g)) != 0
+                || std::memcmp(&g, &s_prevMerged, sizeof(g)) != 0) {
+                ++s_mergePacket;
+                s_prevMerged = g;
+            }
+            state->dwPacketNumber += s_mergePacket;
+        }
+    }
+    if (StereoTest_IsEnabled() && CameraRigHook_IsEnabled())
+        g.sThumbRY = 0;
     if (g_blocking.load(std::memory_order_relaxed)) {
         std::memset(&g, 0, sizeof(g));
         return r;
@@ -845,7 +902,7 @@ void InstallDirectInput()
         }
         MH_STATUS st = MH_CreateHook(diVt[3], reinterpret_cast<void*>(detour), reinterpret_cast<void**>(original));
         if (st == MH_OK)
-            st = MH_EnableHook(diVt[3]);
+            st = Hooks_IsBatchHookInstall() ? MH_QueueEnableHook(diVt[3]) : MH_EnableHook(diVt[3]);
         Log_Printf("InputBlock: IDirectInput8%s::CreateDevice hook -> %d", flavour, static_cast<int>(st));
         di->Release();
     };
@@ -867,7 +924,7 @@ void InstallXInput()
         MH_STATUS st = MH_CreateHook(const_cast<void*>(target), reinterpret_cast<void*>(&hkXInputGetState),
             reinterpret_cast<void**>(&oXInputGetState));
         if (st == MH_OK)
-            st = MH_EnableHook(const_cast<void*>(target));
+            st = Hooks_IsBatchHookInstall() ? MH_QueueEnableHook(const_cast<void*>(target)) : MH_EnableHook(const_cast<void*>(target));
         Log_Printf("InputBlock: xinput1_3 XInputGetState hook -> %d", static_cast<int>(st));
         if (st == MH_OK)
             g_padReader = oXInputGetState;
@@ -1034,21 +1091,23 @@ UINT WINAPI hkGetRawInputData(HRAWINPUT h, UINT command, LPVOID data, PUINT size
 {
     const UINT r = oGetRawInputData(h, command, data, size, headerSize);
     if (r != static_cast<UINT>(-1) && data && command == RID_INPUT
-        && g_blocking.load(std::memory_order_relaxed) && CalledFromSomebodyElse(_ReturnAddress())) {
-        g_counts.raw.fetch_add(1, std::memory_order_relaxed);
-        // The event is real and has to keep its shape, or a caller that trusts
-        // the return value reads a half-filled buffer. It simply says nothing
-        // happened: no movement, no wheel, no buttons.
-        RAWINPUT* ri = static_cast<RAWINPUT*>(data);
-        if (ri->header.dwType == RIM_TYPEMOUSE) {
-            NoteRealMouseMove(ri->data.mouse.lLastX, ri->data.mouse.lLastY);
-            ri->data.mouse.lLastX = 0;
-            ri->data.mouse.lLastY = 0;
-            ri->data.mouse.usButtonFlags = 0;
-            ri->data.mouse.usButtonData = 0;
-        } else if (ri->header.dwType == RIM_TYPEKEYBOARD) {
-            ri->data.keyboard.VKey = 0;
-            ri->data.keyboard.Message = WM_NULL;
+        && CalledFromSomebodyElse(_ReturnAddress())) {
+        const bool blocking = g_blocking.load(std::memory_order_relaxed);
+        const bool disableMouse = g_disableGameMouse.load(std::memory_order_relaxed);
+        if (blocking || disableMouse) {
+            g_counts.raw.fetch_add(1, std::memory_order_relaxed);
+            RAWINPUT* ri = static_cast<RAWINPUT*>(data);
+            if (ri->header.dwType == RIM_TYPEMOUSE) {
+                if (blocking)
+                    NoteRealMouseMove(ri->data.mouse.lLastX, ri->data.mouse.lLastY);
+                ri->data.mouse.lLastX = 0;
+                ri->data.mouse.lLastY = 0;
+                ri->data.mouse.usButtonFlags = 0;
+                ri->data.mouse.usButtonData = 0;
+            } else if (blocking && ri->header.dwType == RIM_TYPEKEYBOARD) {
+                ri->data.keyboard.VKey = 0;
+                ri->data.keyboard.Message = WM_NULL;
+            }
         }
     }
     return r;
@@ -1057,22 +1116,27 @@ UINT WINAPI hkGetRawInputData(HRAWINPUT h, UINT command, LPVOID data, PUINT size
 UINT WINAPI hkGetRawInputBuffer(PRAWINPUT data, PUINT size, UINT headerSize)
 {
     const UINT r = oGetRawInputBuffer(data, size, headerSize);
-    if (r != static_cast<UINT>(-1) && r != 0 && data && g_blocking.load(std::memory_order_relaxed)
+    if (r != static_cast<UINT>(-1) && r != 0 && data
         && CalledFromSomebodyElse(_ReturnAddress())) {
-        g_counts.raw.fetch_add(r, std::memory_order_relaxed);
-        RAWINPUT* ri = data;
-        for (UINT i = 0; i < r && ri; ++i) {
-            if (ri->header.dwType == RIM_TYPEMOUSE) {
-                NoteRealMouseMove(ri->data.mouse.lLastX, ri->data.mouse.lLastY);
-                ri->data.mouse.lLastX = 0;
-                ri->data.mouse.lLastY = 0;
-                ri->data.mouse.usButtonFlags = 0;
-                ri->data.mouse.usButtonData = 0;
-            } else if (ri->header.dwType == RIM_TYPEKEYBOARD) {
-                ri->data.keyboard.VKey = 0;
-                ri->data.keyboard.Message = WM_NULL;
+        const bool blocking = g_blocking.load(std::memory_order_relaxed);
+        const bool disableMouse = g_disableGameMouse.load(std::memory_order_relaxed);
+        if (blocking || disableMouse) {
+            g_counts.raw.fetch_add(r, std::memory_order_relaxed);
+            RAWINPUT* ri = data;
+            for (UINT i = 0; i < r && ri; ++i) {
+                if (ri->header.dwType == RIM_TYPEMOUSE) {
+                    if (blocking)
+                        NoteRealMouseMove(ri->data.mouse.lLastX, ri->data.mouse.lLastY);
+                    ri->data.mouse.lLastX = 0;
+                    ri->data.mouse.lLastY = 0;
+                    ri->data.mouse.usButtonFlags = 0;
+                    ri->data.mouse.usButtonData = 0;
+                } else if (blocking && ri->header.dwType == RIM_TYPEKEYBOARD) {
+                    ri->data.keyboard.VKey = 0;
+                    ri->data.keyboard.Message = WM_NULL;
+                }
+                ri = NEXTRAWINPUTBLOCK(ri);
             }
-            ri = NEXTRAWINPUTBLOCK(ri);
         }
     }
     return r;
@@ -1176,10 +1240,16 @@ BOOL WINAPI hkGetCursorPos(LPPOINT p)
             haveFrom = true;
             g_parkedSinceRead = false;
         }
-        if (haveFrom)
+        if (haveFrom && !g_disableGameMouse.load(std::memory_order_relaxed))
             NoteRealMouseMove(p->x - from.x, p->y - from.y);
         s_lastRead = *p;
         s_haveRead = true;
+    }
+    if (p && g_disableGameMouse.load(std::memory_order_relaxed) && CalledFromGame(_ReturnAddress())) {
+        if (g_haveParked)
+            *p = g_parkedAt;
+        else if (g_frozenCursor.x != 0 || g_frozenCursor.y != 0)
+            *p = g_frozenCursor;
     }
     return ok;
 }
@@ -1190,6 +1260,11 @@ SHORT WINAPI hkGetKeyState(int vk)
         if (g_blocking.load(std::memory_order_relaxed)) {
             g_counts.keyState.fetch_add(1, std::memory_order_relaxed);
             return 0;
+        }
+        if (g_disableGameMouse.load(std::memory_order_relaxed)
+            && (vk == VK_LBUTTON || vk == VK_RBUTTON || vk == VK_MBUTTON || vk == VK_XBUTTON1 || vk == VK_XBUTTON2)) {
+            if (!MouseAimMode() || !MotionKeyDown(vk))
+                return 0;
         }
         CaptureWinKeyMaskIfPending();
         if (MaskedAfterClose(vk))
@@ -1206,6 +1281,11 @@ SHORT WINAPI hkGetAsyncKeyState(int vk)
         if (g_blocking.load(std::memory_order_relaxed)) {
             g_counts.asyncKey.fetch_add(1, std::memory_order_relaxed);
             return 0;
+        }
+        if (g_disableGameMouse.load(std::memory_order_relaxed)
+            && (vk == VK_LBUTTON || vk == VK_RBUTTON || vk == VK_MBUTTON || vk == VK_XBUTTON1 || vk == VK_XBUTTON2)) {
+            if (!MouseAimMode() || !MotionKeyDown(vk))
+                return 0;
         }
         CaptureWinKeyMaskIfPending();
         if (MaskedAfterClose(vk))
@@ -1226,12 +1306,23 @@ BOOL WINAPI hkGetKeyboardState(PBYTE keys)
         std::memset(keys, 0, 256);
         return r;
     }
+    if (g_disableGameMouse.load(std::memory_order_relaxed) && keys) {
+        if (!MouseAimMode() || !MotionKeyDown(VK_LBUTTON)) keys[VK_LBUTTON] = 0;
+        if (!MouseAimMode() || !MotionKeyDown(VK_RBUTTON)) keys[VK_RBUTTON] = 0;
+        keys[VK_MBUTTON] = 0;
+        keys[VK_XBUTTON1] = 0;
+        keys[VK_XBUTTON2] = 0;
+    }
     CaptureWinKeyMaskIfPending();
     for (int vk = 1; vk < 256; ++vk)
         if (g_winKeyMask[vk] && MaskedAfterClose(vk))
             keys[vk] = 0;
     if (MouseAimMode()) {
-        static const int kMotionKeys[] = { VK_RBUTTON, VK_LBUTTON, 'W', 'A', 'S', 'D', VK_SPACE, 'R', VK_ESCAPE };
+        if (MotionKeyDown(VK_SPACE))
+            keys[VK_SPACE] = 0x80;
+        if (MotionKeyDown(VK_RETURN))
+            keys[VK_RETURN] = 0x80;
+        static const int kMotionKeys[] = { VK_RBUTTON, VK_LBUTTON, 'W', 'A', 'S', 'D', 'R', VK_ESCAPE };
         for (const int vk : kMotionKeys) {
             if (MotionKeyDown(vk))
                 keys[vk] = 0x80;
@@ -1260,32 +1351,57 @@ void DivertMessage(LPMSG msg, bool removed)
     msg->message = WM_NULL;
 }
 
+static bool IsMouseMsgOnly(UINT m)
+{
+    return (m >= WM_MOUSEFIRST && m <= WM_MOUSELAST) || m == WM_MOUSEHOVER || m == WM_MOUSELEAVE || m == WM_INPUT;
+}
+
 BOOL WINAPI hkPeekMessageA(LPMSG msg, HWND hwnd, UINT lo, UINT hi, UINT flags)
 {
     const BOOL r = oPeekMessageA(msg, hwnd, lo, hi, flags);
-    if (r && g_blocking.load(std::memory_order_relaxed) && CalledFromSomebodyElse(_ReturnAddress()))
-        DivertMessage(msg, (flags & PM_REMOVE) != 0);
+    if (r && CalledFromSomebodyElse(_ReturnAddress())) {
+        if (g_blocking.load(std::memory_order_relaxed)) {
+            DivertMessage(msg, (flags & PM_REMOVE) != 0);
+        } else if (g_disableGameMouse.load(std::memory_order_relaxed) && msg && IsMouseMsgOnly(msg->message)) {
+            msg->message = WM_NULL;
+        }
+    }
     return r;
 }
 BOOL WINAPI hkPeekMessageW(LPMSG msg, HWND hwnd, UINT lo, UINT hi, UINT flags)
 {
     const BOOL r = oPeekMessageW(msg, hwnd, lo, hi, flags);
-    if (r && g_blocking.load(std::memory_order_relaxed) && CalledFromSomebodyElse(_ReturnAddress()))
-        DivertMessage(msg, (flags & PM_REMOVE) != 0);
+    if (r && CalledFromSomebodyElse(_ReturnAddress())) {
+        if (g_blocking.load(std::memory_order_relaxed)) {
+            DivertMessage(msg, (flags & PM_REMOVE) != 0);
+        } else if (g_disableGameMouse.load(std::memory_order_relaxed) && msg && IsMouseMsgOnly(msg->message)) {
+            msg->message = WM_NULL;
+        }
+    }
     return r;
 }
 BOOL WINAPI hkGetMessageA(LPMSG msg, HWND hwnd, UINT lo, UINT hi)
 {
     const BOOL r = oGetMessageA(msg, hwnd, lo, hi);
-    if (r > 0 && g_blocking.load(std::memory_order_relaxed) && CalledFromSomebodyElse(_ReturnAddress()))
-        DivertMessage(msg, true);
+    if (r > 0 && CalledFromSomebodyElse(_ReturnAddress())) {
+        if (g_blocking.load(std::memory_order_relaxed)) {
+            DivertMessage(msg, true);
+        } else if (g_disableGameMouse.load(std::memory_order_relaxed) && msg && IsMouseMsgOnly(msg->message)) {
+            msg->message = WM_NULL;
+        }
+    }
     return r;
 }
 BOOL WINAPI hkGetMessageW(LPMSG msg, HWND hwnd, UINT lo, UINT hi)
 {
     const BOOL r = oGetMessageW(msg, hwnd, lo, hi);
-    if (r > 0 && g_blocking.load(std::memory_order_relaxed) && CalledFromSomebodyElse(_ReturnAddress()))
-        DivertMessage(msg, true);
+    if (r > 0 && CalledFromSomebodyElse(_ReturnAddress())) {
+        if (g_blocking.load(std::memory_order_relaxed)) {
+            DivertMessage(msg, true);
+        } else if (g_disableGameMouse.load(std::memory_order_relaxed) && msg && IsMouseMsgOnly(msg->message)) {
+            msg->message = WM_NULL;
+        }
+    }
     return r;
 }
 
@@ -1296,7 +1412,7 @@ void HookExport(HMODULE module, const char* name, void* detour, void** original)
     if (target) {
         st = MH_CreateHook(target, detour, original);
         if (st == MH_OK)
-            st = MH_EnableHook(target);
+            st = Hooks_IsBatchHookInstall() ? MH_QueueEnableHook(target) : MH_EnableHook(target);
     }
     Log_Printf("InputBlock: %s hook -> %d", name, static_cast<int>(st));
 }
@@ -1551,7 +1667,108 @@ bool ReadDiPad(XINPUT_STATE* out)
     return true;
 }
 
+typedef unsigned char(__fastcall* TitleCheckStart_t)(void* self, void* edxUnused);
+TitleCheckStart_t oTitleCheckStart = nullptr;
+
+unsigned char TryTitleAnyButton(void* self, bool vrTriggerEdge, unsigned int* outSlot)
+{
+    if (!self)
+        return 0;
+    __try {
+        auto* base = static_cast<unsigned char*>(self);
+        if (base[0x5DC] != 0)
+            return 0;
+        for (unsigned int i = 0; i < 2; ++i) {
+            unsigned int newlyPressed = 0;
+            std::memcpy(&newlyPressed, base + 0x198 + i * 0x2C0, sizeof(newlyPressed));
+            if ((newlyPressed & 0xF008u) != 0) {
+                std::memcpy(base + 0x5D8, &i, sizeof(i));
+                if (outSlot)
+                    *outSlot = i;
+                return 1;
+            }
+        }
+        if (vrTriggerEdge) {
+            const unsigned int slot0 = 0;
+            std::memcpy(base + 0x5D8, &slot0, sizeof(slot0));
+            if (outSlot)
+                *outSlot = 0;
+            return 1;
+        }
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        return 0;
+    }
+    return 0;
+}
+
+unsigned char __fastcall hkTitleCheckStart(void* self, void* edxUnused)
+{
+    if (g_blocking.load(std::memory_order_relaxed))
+        return 0;
+    const unsigned char orig = oTitleCheckStart ? oTitleCheckStart(self, edxUnused) : 0;
+    if (orig)
+        return orig;
+
+    static bool s_prevTrig = false;
+    static ULONGLONG s_lastCallMs = 0;
+    const ULONGLONG now = GetTickCount64();
+    if (s_lastCallMs == 0 || now - s_lastCallMs > 500ull)
+        s_prevTrig = false;
+    s_lastCallMs = now;
+
+    bool vrTriggerEdge = false;
+    XINPUT_GAMEPAD vr = {};
+    if (XrInput_GetPad(&vr)) {
+        const bool trigDown = vr.bRightTrigger > 128;
+        vrTriggerEdge = trigDown && !s_prevTrig;
+        s_prevTrig = trigDown;
+    } else {
+        s_prevTrig = false;
+    }
+
+    unsigned int slot = 0;
+    if (TryTitleAnyButton(self, vrTriggerEdge, &slot)) {
+        static bool s_logged = false;
+        if (!s_logged) {
+            s_logged = true;
+            Log_Printf("InputBlock: title screen advanced via any-button XInput hook (slot %u)", slot);
+        }
+        return 1;
+    }
+    return 0;
+}
+
+void InstallTitleAnyButtonHook()
+{
+    constexpr DWORD kRvaTitleCheckStart = 0x399A60;
+    constexpr BYTE kExpectedPrologue[16] = {
+        0x80, 0xB9, 0xDC, 0x05, 0x00, 0x00, 0x00, 0x75,
+        0x21, 0x8B, 0x15, 0x40, 0x9C, 0x24, 0x01, 0x33
+    };
+    const uintptr_t moduleBase = reinterpret_cast<uintptr_t>(GetModuleHandleA(nullptr));
+    void* target = reinterpret_cast<void*>(moduleBase + kRvaTitleCheckStart);
+    if (!moduleBase || std::memcmp(target, kExpectedPrologue, sizeof(kExpectedPrologue)) != 0) {
+        Log_Printf("InputBlock: title any-button hook prologue mismatch at exe+%lX", kRvaTitleCheckStart);
+        return;
+    }
+    MH_STATUS st = MH_CreateHook(target, reinterpret_cast<void*>(&hkTitleCheckStart),
+        reinterpret_cast<void**>(&oTitleCheckStart));
+    if (st == MH_OK || st == MH_ERROR_ALREADY_CREATED)
+        st = Hooks_IsBatchHookInstall() ? MH_QueueEnableHook(target) : MH_EnableHook(target);
+    Log_Printf("InputBlock: title any-button hook at exe+399A60 -> %d", static_cast<int>(st));
+}
+
 } // namespace
+
+void InputBlock_SetDisableGameMouse(bool disable)
+{
+    g_disableGameMouse.store(disable, std::memory_order_relaxed);
+}
+
+bool InputBlock_GetDisableGameMouse()
+{
+    return g_disableGameMouse.load(std::memory_order_relaxed);
+}
 
 void InputBlock_SetWindow(HWND hwnd)
 {
@@ -1571,6 +1788,7 @@ void InputBlock_Install()
     InstallDirectInput();
     InstallXInput();
     InstallWin32();
+    InstallTitleAnyButtonHook();
 }
 
 void InputBlock_SetBlocking(bool blocking)

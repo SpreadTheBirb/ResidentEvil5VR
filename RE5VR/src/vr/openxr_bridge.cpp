@@ -1,5 +1,6 @@
 #include "openxr_bridge.h"
 #include "../render/stereo_test.h"
+#include "../hooks/camera_rig_hook.h"
 #include "../render/mat3.h"
 #include "../proxy/real_d3d9.h"
 #include "../util/build_config.h"
@@ -67,6 +68,7 @@ XrSpace g_xrLocalSpace = XR_NULL_HANDLE;
 // extension entry points aren't guaranteed to be statically linkable.
 bool g_displayRefreshRateExtSupported = false;
 PFN_xrEnumerateDisplayRefreshRatesFB g_xrEnumerateDisplayRefreshRatesFB = nullptr;
+PFN_xrGetDisplayRefreshRateFB g_xrGetDisplayRefreshRateFB = nullptr;
 PFN_xrRequestDisplayRefreshRateFB g_xrRequestDisplayRefreshRateFB = nullptr;
 
 // XR_EXT_performance_settings: 2026-07-29 adb logcat capture caught
@@ -80,6 +82,14 @@ PFN_xrRequestDisplayRefreshRateFB g_xrRequestDisplayRefreshRateFB = nullptr;
 // client) can override or coexist with VD's own "sustained low" default.
 bool g_perfSettingsExtSupported = false;
 PFN_xrPerfSettingsSetPerformanceLevelEXT g_xrPerfSettingsSetPerformanceLevelEXT = nullptr;
+
+// XR_FB_body_tracking: Quest 3 inside-out upper body tracking extension.
+bool g_bodyTrackingExtSupported = false;
+bool g_systemSupportsBodyTracking = false;
+PFN_xrCreateBodyTrackerFB g_xrCreateBodyTrackerFB = nullptr;
+PFN_xrDestroyBodyTrackerFB g_xrDestroyBodyTrackerFB = nullptr;
+PFN_xrLocateBodyJointsFB g_xrLocateBodyJointsFB = nullptr;
+XrBodyTrackerFB g_xrBodyTracker = XR_NULL_HANDLE;
 
 // What VDXR itself recommends per eye (queried via
 // xrEnumerateViewConfigurationViews) - suspected 2026-07-29 to matter for
@@ -126,7 +136,10 @@ struct RenderedPose {
     std::atomic<double> presentedMs{ 0.0 };
     std::atomic<XRBridgePoseId> id{ 0 }; // written last: id != 0 means the entry is complete
 };
-constexpr size_t kPoseRingSize = 16;
+constexpr size_t kPoseRingSize = 64;
+static XrPosef s_lastGoodSubmitPose[2] = {};
+static XrFovf s_lastGoodSubmitFov[2] = {};
+static bool s_haveLastGoodSubmitPose = false;
 RenderedPose g_poseRing[kPoseRingSize];
 std::atomic<XRBridgePoseId> g_nextPoseId{ 1 };
 std::atomic<XRBridgePoseId> g_currentPoseId{ 0 };
@@ -177,7 +190,7 @@ std::atomic<XRBridgePoseId> g_slotPoseId[2] = {};
 std::atomic<bool> g_directAddonSubmit{ true };
 // How long the submit thread may wait for the addon's GPU work rather than
 // skip a frame. Bounded on purpose - see the header note on maxWaitMs.
-constexpr double kDirectSubmitWaitMs = 3.0;
+constexpr double kDirectSubmitWaitMs = 5.0;
 // Pose tagged per ADDON slot (the direct path's equivalent of g_slotPoseId).
 std::atomic<XRBridgePoseId> g_addonSlotPoseId[2] = {};
 // Which pose each SWAPCHAIN image currently holds. Runtimes hand out images
@@ -370,6 +383,7 @@ Mat3 ScaleRotation(const Mat3& m, float gain)
 }
 
 XRBridgeEyeView g_eyeViews[2] = {};
+XRBridgeHandSnapshot g_eyeViewHands[2] = {};
 // Written by the XR submit thread, read by the render thread: a pose must
 // be copied in or out whole, never half of one frame and half of the next.
 SRWLOCK g_eyeViewsLock = SRWLOCK_INIT;
@@ -379,6 +393,7 @@ XRBridgePoseId g_eyeViewsPoseId = 0;
 // own tracking space. Same lock, same reason. See VRBridge_GetTrackingFrame.
 float g_trackingFrame[9] = {};
 bool g_haveTrackingFrame = false;
+XRBridgeUpperBodyPose g_upperBodyPose = {};
 
 // Per-eye orientation reference, captured once per eye the first time a
 // valid view is located after XR mode is (re-)enabled - same recenter-on-
@@ -413,15 +428,132 @@ Mat3 g_eyeReference[2] = { Mat3Identity(), Mat3Identity() };
 // Note this is NOT Mat3Identity(): with Forward along -Z the rows form a
 // determinant -1 basis, exactly as QuaternionToMat3 produces for a real pose -
 // which is what makes delta = now * transpose(reference) a proper rotation.
+// Dynamic frame-pacing sync between the XR submit thread and game render thread.
+std::atomic<int> g_xrSessionState{ XR_SESSION_STATE_UNKNOWN };
+SRWLOCK g_xrTickLock = SRWLOCK_INIT;
+CONDITION_VARIABLE g_xrTickCv = CONDITION_VARIABLE_INIT;
+std::atomic<uint64_t> g_xrFrameSeq{ 0 };
+std::atomic<bool> g_xrShouldRender{ false };
+
+void SignalXrFrameTick(bool incrementSeq)
+{
+    AcquireSRWLockExclusive(&g_xrTickLock);
+    if (incrementSeq)
+        g_xrFrameSeq.fetch_add(1, std::memory_order_release);
+    ReleaseSRWLockExclusive(&g_xrTickLock);
+    WakeAllConditionVariable(&g_xrTickCv);
+}
+std::atomic<float> g_nominalPeriodMs{ 0.0f };
+float g_periodRing[9] = {};
+int g_periodRingPos = 0;
+int g_periodRingCount = 0;
+
+// SteamVR dashboard / OVRAS STAGE-offset compensation state.
+struct DashCompState {
+    bool active = false;
+    Mat3 q = Mat3Identity();
+    float visOrigin[3] = {};
+    float focusOrigin[3] = {};
+};
+SRWLOCK g_dashCompLock = SRWLOCK_INIT;
+DashCompState g_dashCompPublished = {};
+
+// Submit-thread-only tracking for dashboard STAGE shift & restoration.
+bool g_havePrevRaw = false;
+bool g_havePrevRawPos = false;
+Mat3 g_prevRawYawRef = Mat3Identity();
+float g_prevRawPos[3] = {};
+bool g_dashCompActive = false;
+Mat3 g_dashCompQ = Mat3Identity();
+float g_dashVisPosOrigin[3] = {};
+float g_dashFocusPosOrigin[3] = {};
+Mat3 g_lastCompYawRef = Mat3Identity();
+float g_lastCompPos[3] = {};
+ULONGLONG g_dashReturnFocusedMs = 0;
+
+// Pending OpenXR LOCAL reference space recenter (Steam menu button hold).
+bool g_pendingSystemRecenter = false;
+XrTime g_pendingSystemRecenterTime = 0;
+ULONGLONG g_pendingSystemRecenterMs = 0;
+int g_pendingSystemRecenterDelayFrames = 0;
+
+float YawAngleDiffDeg(const Mat3& a, const Mat3& b)
+{
+    float d = a.m[6] * b.m[6] + a.m[8] * b.m[8];
+    if (d > 1.0f) d = 1.0f;
+    if (d < -1.0f) d = -1.0f;
+    return std::acos(d) * 57.2957795f;
+}
+
+float HorizDist2D(const float a[3], const float b[3])
+{
+    const float dx = a[0] - b[0];
+    const float dz = a[2] - b[2];
+    return std::sqrt(dx * dx + dz * dz);
+}
+
+float Dist3D(const float a[3], const float b[3])
+{
+    const float dx = a[0] - b[0];
+    const float dy = a[1] - b[1];
+    const float dz = a[2] - b[2];
+    return std::sqrt(dx * dx + dy * dy + dz * dz);
+}
+
+void ApplyDashCompTransform(const DashCompState& s, float pos[3], float rot[9])
+{
+    if (!s.active)
+        return;
+    if (pos) {
+        const float dp[3] = {
+            pos[0] - s.visOrigin[0],
+            pos[1] - s.visOrigin[1],
+            pos[2] - s.visOrigin[2]
+        };
+        for (int c = 0; c < 3; ++c) {
+            pos[c] = s.focusOrigin[c]
+                + dp[0] * s.q.m[0 * 3 + c]
+                + dp[1] * s.q.m[1 * 3 + c]
+                + dp[2] * s.q.m[2 * 3 + c];
+        }
+    }
+    if (rot) {
+        Mat3 m{};
+        std::memcpy(m.m, rot, sizeof(m.m));
+        const Mat3 out = Mat3Multiply(m, s.q);
+        std::memcpy(rot, out.m, sizeof(out.m));
+    }
+}
+
+void ResetDashboardCompensation()
+{
+    g_havePrevRaw = false;
+    g_havePrevRawPos = false;
+    g_prevRawYawRef = Mat3Identity();
+    std::memset(g_prevRawPos, 0, sizeof(g_prevRawPos));
+    g_dashCompActive = false;
+    g_dashCompQ = Mat3Identity();
+    std::memset(g_dashVisPosOrigin, 0, sizeof(g_dashVisPosOrigin));
+    std::memset(g_dashFocusPosOrigin, 0, sizeof(g_dashFocusPosOrigin));
+    g_lastCompYawRef = Mat3Identity();
+    std::memset(g_lastCompPos, 0, sizeof(g_lastCompPos));
+    g_dashReturnFocusedMs = 0;
+
+    AcquireSRWLockExclusive(&g_dashCompLock);
+    g_dashCompPublished = {};
+    ReleaseSRWLockExclusive(&g_dashCompLock);
+}
+
 std::atomic<bool> g_recenterRequested{ false };
 
 Mat3 YawOnlyReference(const Mat3& head)
 {
     float f[3] = { head.m[6], 0.0f, head.m[8] };
     float len = std::sqrt(f[0] * f[0] + f[2] * f[2]);
-    if (len < 0.15f) {
-        // Looking almost straight up or down: forward has no usable heading,
-        // so take it from the right axis instead (Forward = Up x Right).
+    const float upY = head.m[4];
+    if (len < 0.50f || upY < 0.50f) {
+        // Looking steeply up/down or past 90 degrees (where upY <= 0 and forward inverts):
+        // take horizontal forward from the pitch-invariant Right axis (Forward = Up x Right).
         const float r[3] = { head.m[0], 0.0f, head.m[2] };
         const float rl = std::sqrt(r[0] * r[0] + r[2] * r[2]);
         if (rl < 1e-4f)
@@ -1149,6 +1281,10 @@ bool ActiveRuntimeLooksLikeOculus()
     return oculus;
 }
 
+#ifndef XR_VALVE_FRAME_CONTROLLER_INTERACTION_EXTENSION_NAME
+#define XR_VALVE_FRAME_CONTROLLER_INTERACTION_EXTENSION_NAME "XR_VALVE_frame_controller_interaction"
+#endif
+
 bool InitOpenXRInstanceAndSystem()
 {
     // Check whether this runtime supports XR_FB_display_refresh_rate before
@@ -1160,11 +1296,20 @@ bool InitOpenXRInstanceAndSystem()
     xrEnumerateInstanceExtensionProperties(nullptr, extPropCount, &extPropCount, extProps.data());
     bool haveDisplayRefreshRateExt = false;
     bool havePerfSettingsExt = false;
+    bool haveBodyTrackingExt = false;
+    bool haveViveTrackerExt = false;
+    bool haveFrameControllerExt = false;
     for (const auto& ext : extProps) {
         if (std::strcmp(ext.extensionName, XR_FB_DISPLAY_REFRESH_RATE_EXTENSION_NAME) == 0) {
             haveDisplayRefreshRateExt = true;
         } else if (std::strcmp(ext.extensionName, XR_EXT_PERFORMANCE_SETTINGS_EXTENSION_NAME) == 0) {
             havePerfSettingsExt = true;
+        } else if (std::strcmp(ext.extensionName, XR_FB_BODY_TRACKING_EXTENSION_NAME) == 0) {
+            haveBodyTrackingExt = true;
+        } else if (std::strcmp(ext.extensionName, XR_HTCX_VIVE_TRACKER_INTERACTION_EXTENSION_NAME) == 0) {
+            haveViveTrackerExt = true;
+        } else if (std::strcmp(ext.extensionName, XR_VALVE_FRAME_CONTROLLER_INTERACTION_EXTENSION_NAME) == 0) {
+            haveFrameControllerExt = true;
         }
     }
     Log_Printf("XRBridge: %s supported by runtime",
@@ -1190,6 +1335,26 @@ bool InitOpenXRInstanceAndSystem()
         extensions.push_back(XR_FB_DISPLAY_REFRESH_RATE_EXTENSION_NAME);
     if (havePerfSettingsExt)
         extensions.push_back(XR_EXT_PERFORMANCE_SETTINGS_EXTENSION_NAME);
+    if (haveBodyTrackingExt) {
+        Log_Printf("XRBridge: %s supported by runtime", XR_FB_DISPLAY_REFRESH_RATE_EXTENSION_NAME ? XR_FB_BODY_TRACKING_EXTENSION_NAME : XR_FB_BODY_TRACKING_EXTENSION_NAME);
+        extensions.push_back(XR_FB_BODY_TRACKING_EXTENSION_NAME);
+    } else {
+        Log_Printf("XRBridge: %s NOT supported by runtime (using Vive Trackers / Quest 3 inside-out estimator)", XR_FB_BODY_TRACKING_EXTENSION_NAME);
+    }
+    if (haveViveTrackerExt) {
+        Log_Printf("XRBridge: %s supported by runtime (Vive Trackers enabled for SteamLink / SteamVR / Virtual Desktop)",
+            XR_HTCX_VIVE_TRACKER_INTERACTION_EXTENSION_NAME);
+        extensions.push_back(XR_HTCX_VIVE_TRACKER_INTERACTION_EXTENSION_NAME);
+    } else {
+        Log_Printf("XRBridge: %s NOT supported by runtime", XR_HTCX_VIVE_TRACKER_INTERACTION_EXTENSION_NAME);
+    }
+    if (haveFrameControllerExt) {
+        Log_Printf("XRBridge: %s supported by runtime (Steam Frame controllers enabled)",
+            XR_VALVE_FRAME_CONTROLLER_INTERACTION_EXTENSION_NAME);
+        extensions.push_back(XR_VALVE_FRAME_CONTROLLER_INTERACTION_EXTENSION_NAME);
+    } else {
+        Log_Printf("XRBridge: %s NOT supported by runtime", XR_VALVE_FRAME_CONTROLLER_INTERACTION_EXTENSION_NAME);
+    }
 
     XrInstanceCreateInfo instanceInfo{ XR_TYPE_INSTANCE_CREATE_INFO };
     instanceInfo.enabledExtensionCount = static_cast<uint32_t>(extensions.size());
@@ -1225,6 +1390,8 @@ bool InitOpenXRInstanceAndSystem()
     if (haveDisplayRefreshRateExt) {
         xrGetInstanceProcAddr(g_xrInstance, "xrEnumerateDisplayRefreshRatesFB",
             reinterpret_cast<PFN_xrVoidFunction*>(&g_xrEnumerateDisplayRefreshRatesFB));
+        xrGetInstanceProcAddr(g_xrInstance, "xrGetDisplayRefreshRateFB",
+            reinterpret_cast<PFN_xrVoidFunction*>(&g_xrGetDisplayRefreshRateFB));
         xrGetInstanceProcAddr(g_xrInstance, "xrRequestDisplayRefreshRateFB",
             reinterpret_cast<PFN_xrVoidFunction*>(&g_xrRequestDisplayRefreshRateFB));
         g_displayRefreshRateExtSupported = g_xrEnumerateDisplayRefreshRatesFB && g_xrRequestDisplayRefreshRateFB;
@@ -1236,6 +1403,21 @@ bool InitOpenXRInstanceAndSystem()
         xrGetInstanceProcAddr(g_xrInstance, "xrPerfSettingsSetPerformanceLevelEXT",
             reinterpret_cast<PFN_xrVoidFunction*>(&g_xrPerfSettingsSetPerformanceLevelEXT));
         g_perfSettingsExtSupported = g_xrPerfSettingsSetPerformanceLevelEXT != nullptr;
+        Log_Printf("XRBridge: perf settings function pointer resolved -> %s",
+            g_perfSettingsExtSupported ? "OK" : "FAILED");
+    }
+    if (haveBodyTrackingExt) {
+        xrGetInstanceProcAddr(g_xrInstance, "xrCreateBodyTrackerFB",
+            reinterpret_cast<PFN_xrVoidFunction*>(&g_xrCreateBodyTrackerFB));
+        xrGetInstanceProcAddr(g_xrInstance, "xrDestroyBodyTrackerFB",
+            reinterpret_cast<PFN_xrVoidFunction*>(&g_xrDestroyBodyTrackerFB));
+        xrGetInstanceProcAddr(g_xrInstance, "xrLocateBodyJointsFB",
+            reinterpret_cast<PFN_xrVoidFunction*>(&g_xrLocateBodyJointsFB));
+        g_bodyTrackingExtSupported = g_xrCreateBodyTrackerFB && g_xrDestroyBodyTrackerFB && g_xrLocateBodyJointsFB;
+        Log_Printf("XRBridge: XR_FB_body_tracking function pointers resolved -> %s",
+            g_bodyTrackingExtSupported ? "OK" : "FAILED");
+    }
+    if (false) {
         Log_Printf("XRBridge: perf settings function pointer resolved -> %s",
             g_perfSettingsExtSupported ? "OK" : "FAILED");
     }
@@ -1270,9 +1452,15 @@ bool InitOpenXRInstanceAndSystem()
         return false;
     }
 
+    XrSystemBodyTrackingPropertiesFB bodyTrackingProps{ XR_TYPE_SYSTEM_BODY_TRACKING_PROPERTIES_FB };
     XrSystemProperties systemProps{ XR_TYPE_SYSTEM_PROPERTIES };
+    if (g_bodyTrackingExtSupported)
+        systemProps.next = &bodyTrackingProps;
     if (XR_SUCCEEDED(xrGetSystemProperties(g_xrInstance, g_xrSystemId, &systemProps))) {
-        Log_Printf("XRBridge: xrGetSystem OK - system \"%s\" (vendorId=%u)", systemProps.systemName, systemProps.vendorId);
+        g_systemSupportsBodyTracking = g_bodyTrackingExtSupported && (bodyTrackingProps.supportsBodyTracking == XR_TRUE);
+        Log_Printf("XRBridge: xrGetSystem OK - system \"%s\" (vendorId=%u, bodyTracking=%s)",
+            systemProps.systemName, systemProps.vendorId,
+            g_systemSupportsBodyTracking ? "YES (XR_FB_body_tracking)" : "inside-out estimator");
         strncpy_s(g_statusSystemName, systemProps.systemName, _TRUNCATE);
     }
 
@@ -1292,8 +1480,8 @@ bool InitOpenXRInstanceAndSystem()
         Log_Printf("XRBridge: xrEnumerateViewConfigurationViews failed -> %s", XrResultName(r));
     }
 
-    // Motion controllers: actions must exist before any session does.
-    XrInput_OnInstanceCreated(g_xrInstance);
+    // Motion controllers & optional Vive Trackers / Steam Frame controllers: actions must exist before any session does.
+    XrInput_OnInstanceCreated(g_xrInstance, haveViveTrackerExt, haveFrameControllerExt);
 
     return true;
 }
@@ -1374,13 +1562,19 @@ bool CreateD3D11DeviceFor(const XrGraphicsRequirementsD3D11KHR& gfxReq)
     // Studio installed so it likely is, but don't hard-fail the whole
     // bridge if not.
     D3D_FEATURE_LEVEL achievedLevel;
-    HRESULT hr = D3D11CreateDevice(chosenAdapter, D3D_DRIVER_TYPE_UNKNOWN, nullptr, D3D11_CREATE_DEVICE_DEBUG, nullptr, 0,
+    HRESULT hr = E_FAIL;
+#if defined(_DEBUG)
+    hr = D3D11CreateDevice(chosenAdapter, D3D_DRIVER_TYPE_UNKNOWN, nullptr, D3D11_CREATE_DEVICE_DEBUG, nullptr, 0,
         D3D11_SDK_VERSION, &g_d3d11Device, &achievedLevel, &g_d3d11Context);
     if (FAILED(hr)) {
         Log_Printf("XRBridge: D3D11CreateDevice with D3D11_CREATE_DEVICE_DEBUG failed (hr=0x%08lX) - debug layer probably not installed, falling back to non-debug device", hr);
         hr = D3D11CreateDevice(chosenAdapter, D3D_DRIVER_TYPE_UNKNOWN, nullptr, 0, nullptr, 0,
             D3D11_SDK_VERSION, &g_d3d11Device, &achievedLevel, &g_d3d11Context);
     }
+#else
+    hr = D3D11CreateDevice(chosenAdapter, D3D_DRIVER_TYPE_UNKNOWN, nullptr, 0, nullptr, 0,
+        D3D11_SDK_VERSION, &g_d3d11Device, &achievedLevel, &g_d3d11Context);
+#endif
     chosenAdapter->Release();
     if (FAILED(hr)) {
         Log_Printf("XRBridge: D3D11CreateDevice (on OpenXR's required adapter) failed (hr=0x%08lX)", hr);
@@ -1486,13 +1680,54 @@ bool CreateXrSessionAndSwapchains(UINT eyeWidth, UINT eyeHeight, D3DFORMAT d3d9F
     // sync, and attaching is final (v0.4.3).
     XrInput_AttachToSession(g_xrSession);
 
+    // Enumerate supported reference spaces and prioritize XR_REFERENCE_SPACE_TYPE_STAGE
+    // for true physical roomscale locking. STAGE locks the tracking origin and Guardian
+    // boundary to the physical room floor so walking across large spaces (e.g. 18ft garage)
+    // never causes the Guardian boundary to slide or drift with the player!
+    uint32_t refSpaceCount = 0;
+    xrEnumerateReferenceSpaces(g_xrSession, 0, &refSpaceCount, nullptr);
+    bool stageSupported = false;
+    if (refSpaceCount > 0) {
+        std::vector<XrReferenceSpaceType> refSpaces(refSpaceCount);
+        if (XR_SUCCEEDED(xrEnumerateReferenceSpaces(g_xrSession, refSpaceCount, &refSpaceCount, refSpaces.data()))) {
+            for (auto type : refSpaces) {
+                if (type == XR_REFERENCE_SPACE_TYPE_STAGE) {
+                    stageSupported = true;
+                    break;
+                }
+            }
+        }
+    }
+
     XrReferenceSpaceCreateInfo spaceInfo{ XR_TYPE_REFERENCE_SPACE_CREATE_INFO };
-    spaceInfo.referenceSpaceType = XR_REFERENCE_SPACE_TYPE_LOCAL;
+    spaceInfo.referenceSpaceType = stageSupported ? XR_REFERENCE_SPACE_TYPE_STAGE : XR_REFERENCE_SPACE_TYPE_LOCAL;
     spaceInfo.poseInReferenceSpace.orientation = { 0, 0, 0, 1 };
+    spaceInfo.poseInReferenceSpace.position = { 0, 0, 0 };
     r = xrCreateReferenceSpace(g_xrSession, &spaceInfo, &g_xrLocalSpace);
     if (XR_FAILED(r)) {
-        Log_Printf("XRBridge: xrCreateReferenceSpace failed -> %s", XrResultName(r));
-        return false;
+        Log_Printf("XRBridge: xrCreateReferenceSpace (%s) failed -> %s, attempting LOCAL fallback",
+                   stageSupported ? "STAGE" : "LOCAL", XrResultName(r));
+        if (stageSupported) {
+            spaceInfo.referenceSpaceType = XR_REFERENCE_SPACE_TYPE_LOCAL;
+            r = xrCreateReferenceSpace(g_xrSession, &spaceInfo, &g_xrLocalSpace);
+        }
+        if (XR_FAILED(r)) {
+            Log_Printf("XRBridge: xrCreateReferenceSpace failed -> %s", XrResultName(r));
+            return false;
+        }
+    }
+    Log_Printf("XRBridge: successfully created reference space: %s",
+               spaceInfo.referenceSpaceType == XR_REFERENCE_SPACE_TYPE_STAGE
+                   ? "XR_REFERENCE_SPACE_TYPE_STAGE (true physical roomscale, Guardian locked)"
+                   : "XR_REFERENCE_SPACE_TYPE_LOCAL (fallback)");
+
+    if (g_bodyTrackingExtSupported && g_systemSupportsBodyTracking && g_xrCreateBodyTrackerFB) {
+        XrBodyTrackerCreateInfoFB btCreateInfo{ XR_TYPE_BODY_TRACKER_CREATE_INFO_FB };
+        btCreateInfo.bodyJointSet = XR_BODY_JOINT_SET_DEFAULT_FB;
+        XrResult btRes = g_xrCreateBodyTrackerFB(g_xrSession, &btCreateInfo, &g_xrBodyTracker);
+        Log_Printf("XRBridge: xrCreateBodyTrackerFB -> %s", XR_SUCCEEDED(btRes) ? "OK" : XrResultName(btRes));
+        if (XR_FAILED(btRes))
+            g_xrBodyTracker = XR_NULL_HANDLE;
     }
 
     // Now that the runtime has the device, open the dgVoodoo2 addon's shared
@@ -1700,6 +1935,7 @@ void PumpXrEvents()
     while (xrPollEvent(g_xrInstance, &event) == XR_SUCCESS) {
         if (event.type == XR_TYPE_EVENT_DATA_SESSION_STATE_CHANGED) {
             const auto& stateEvent = reinterpret_cast<const XrEventDataSessionStateChanged&>(event);
+            g_xrSessionState.store(static_cast<int>(stateEvent.state), std::memory_order_relaxed);
             Log_Printf("XRBridge: session state -> %d", static_cast<int>(stateEvent.state));
             if (stateEvent.state == XR_SESSION_STATE_READY && !g_xrSessionRunning) {
                 XrSessionBeginInfo beginInfo{ XR_TYPE_SESSION_BEGIN_INFO };
@@ -1712,23 +1948,21 @@ void PumpXrEvents()
                     uint32_t rateCount = 0;
                     g_xrEnumerateDisplayRefreshRatesFB(g_xrSession, 0, &rateCount, nullptr);
                     std::vector<float> rates(rateCount);
-                    g_xrEnumerateDisplayRefreshRatesFB(g_xrSession, rateCount, &rateCount, rates.data());
-                    float maxRate = 0.0f;
+                    if (rateCount > 0)
+                        g_xrEnumerateDisplayRefreshRatesFB(g_xrSession, rateCount, &rateCount, rates.data());
                     std::string rateList;
                     char rateBuf[32];
                     for (float rate : rates) {
                         _snprintf_s(rateBuf, sizeof(rateBuf), _TRUNCATE, "%.1f ", rate);
                         rateList += rateBuf;
-                        if (rate > maxRate) maxRate = rate;
                     }
                     Log_Printf("XRBridge: available display refresh rates: %s", rateList.c_str());
 
-                    if (maxRate > 0.0f) {
-                        XrResult rr = g_xrRequestDisplayRefreshRateFB(g_xrSession, maxRate);
-                        Log_Printf("XRBridge: xrRequestDisplayRefreshRateFB(%.1f) -> %s",
-                            maxRate, XR_SUCCEEDED(rr) ? "OK" : XrResultName(rr));
-                        if (XR_SUCCEEDED(rr))
-                            g_requestedRefreshHz.store(maxRate, std::memory_order_relaxed);
+                    float activeRate = 0.0f;
+                    if (g_xrGetDisplayRefreshRateFB && XR_SUCCEEDED(g_xrGetDisplayRefreshRateFB(g_xrSession, &activeRate))
+                        && activeRate > 0.0f) {
+                        g_requestedRefreshHz.store(activeRate, std::memory_order_relaxed);
+                        Log_Printf("XRBridge: keeping headset refresh rate at %.1f Hz", activeRate);
                     }
                 }
 
@@ -1753,7 +1987,35 @@ void PumpXrEvents()
             } else if (stateEvent.state == XR_SESSION_STATE_STOPPING && g_xrSessionRunning) {
                 xrEndSession(g_xrSession);
                 g_xrSessionRunning = false;
+                g_xrShouldRender.store(false, std::memory_order_release);
+                SignalXrFrameTick(false);
                 Log_Printf("XRBridge: xrEndSession called (STOPPING)");
+            }
+        } else if (event.type == XR_TYPE_EVENT_DATA_DISPLAY_REFRESH_RATE_CHANGED_FB) {
+            const auto& rrEvent = reinterpret_cast<const XrEventDataDisplayRefreshRateChangedFB&>(event);
+            if (rrEvent.toDisplayRefreshRate > 0.0f) {
+                g_requestedRefreshHz.store(rrEvent.toDisplayRefreshRate, std::memory_order_relaxed);
+                g_periodRingPos = 0;
+                g_periodRingCount = 0;
+                g_nominalPeriodMs.store(1000.0f / rrEvent.toDisplayRefreshRate, std::memory_order_relaxed);
+                Log_Printf("XRBridge: headset refresh rate changed %.1f -> %.1f Hz",
+                    rrEvent.fromDisplayRefreshRate, rrEvent.toDisplayRefreshRate);
+            }
+        } else if (event.type == XR_TYPE_EVENT_DATA_REFERENCE_SPACE_CHANGE_PENDING) {
+            const auto& spaceEvent = reinterpret_cast<const XrEventDataReferenceSpaceChangePending&>(event);
+            if (spaceEvent.referenceSpaceType == XR_REFERENCE_SPACE_TYPE_LOCAL) {
+                g_pendingSystemRecenter = true;
+                g_pendingSystemRecenterTime = spaceEvent.changeTime;
+                g_pendingSystemRecenterMs = GetTickCount64();
+                g_pendingSystemRecenterDelayFrames = (spaceEvent.changeTime == 0) ? 2 : 0;
+                Log_Printf("XRBridge: OpenXR LOCAL reference space recenter pending (changeTime=%lld) - "
+                           "will lock height and view on next focused frame",
+                           static_cast<long long>(spaceEvent.changeTime));
+            } else {
+                Log_Printf("XRBridge: OpenXR reference space changed (type=%d) - preserving roomscale anchor",
+                           static_cast<int>(spaceEvent.referenceSpaceType));
+                // Do NOT trigger recenter on STAGE-only chaperone / OVRAS updates:
+                // those shift STAGE without user recentering and would reset roomscale/lean anchors.
             }
         }
         event = { XR_TYPE_EVENT_DATA_BUFFER };
@@ -1788,7 +2050,7 @@ void XrSubmitOneFrame()
     // it keeps firing every 30th call for the entire session lifetime
     // instead of going silent after a fixed budget runs out.
     ++iterCount;
-    const bool logThisIteration = (iterCount % 30 == 0);
+    const bool logThisIteration = (RE5VR_DIAGNOSTICS != 0) && (iterCount % 30 == 0);
 
     {
         ScopedTimer t("PumpXrEvents", logThisIteration);
@@ -1806,8 +2068,20 @@ void XrSubmitOneFrame()
         StallWatch sw("waiting for the runtime frame");
         r = xrWaitFrame(g_xrSession, &waitInfo, &frameState);
         if (XR_SUCCEEDED(r)) {
-            g_statusPredictedPeriodMs.store(static_cast<float>(frameState.predictedDisplayPeriod) / 1000000.0f,
-                std::memory_order_relaxed);
+            const float periodMs = static_cast<float>(frameState.predictedDisplayPeriod) / 1000000.0f;
+            g_statusPredictedPeriodMs.store(periodMs, std::memory_order_relaxed);
+            g_xrShouldRender.store(frameState.shouldRender != XR_FALSE, std::memory_order_release);
+            if (periodMs >= 5.0f && periodMs <= 25.0f) {
+                g_periodRing[g_periodRingPos] = periodMs;
+                g_periodRingPos = (g_periodRingPos + 1) % 9;
+                if (g_periodRingCount < 9)
+                    ++g_periodRingCount;
+                float sorted[9];
+                for (int k = 0; k < g_periodRingCount; ++k)
+                    sorted[k] = g_periodRing[k];
+                std::sort(sorted, sorted + g_periodRingCount);
+                g_nominalPeriodMs.store(sorted[g_periodRingCount / 3], std::memory_order_relaxed);
+            }
             static ULONGLONG s_rateStartMs = 0;
             static unsigned s_rateFrames = 0;
             const ULONGLONG rateNowMs = GetTickCount64();
@@ -1826,10 +2100,9 @@ void XrSubmitOneFrame()
         Log_Printf("XRBridge: xrWaitFrame failed -> %s", XrResultName(r));
         return;
     }
-        // Motion controllers, once per frame while the runtime is handing out
-        // predicted times (v0.4.3). Cheap, and the game thread only ever
-        // reads the snapshot this leaves behind.
-        XrInput_Sync(g_xrSession, g_xrLocalSpace, frameState.predictedDisplayTime);
+        // Motion controllers are synced inside `haveViews` once dashboard STAGE
+        // compensation is up to date (or right before xrEndFrame if !haveViews).
+        bool syncedInputThisFrame = false;
 
         if (frameState.shouldRender)
             ++g_realContentFrameCount;
@@ -1909,46 +2182,186 @@ void XrSubmitOneFrame()
                 // thread is the only writer, so reading them here is safe.)
                 XRBridgeEyeView next[2];
                 std::memcpy(next, g_eyeViews, sizeof(next));
-                if (g_recenterRequested.exchange(false, std::memory_order_acquire)) {
+                const bool positionValid = haveViews &&
+                    (viewState.viewStateFlags & XR_VIEW_STATE_POSITION_VALID_BIT) != 0 &&
+                    (viewState.viewStateFlags & XR_VIEW_STATE_POSITION_TRACKED_BIT) != 0;
+
+                const int rightIdx = (viewCount >= 2) ? 1 : 0;
+                float eyePos[2][3] = {
+                    { views[0].pose.position.x, views[0].pose.position.y, views[0].pose.position.z },
+                    { views[rightIdx].pose.position.x, views[rightIdx].pose.position.y, views[rightIdx].pose.position.z }
+                };
+                Mat3 eyeMat[2] = { Mat3Identity(), Mat3Identity() };
+                bool eyePoseUsable[2] = { false, false };
+                for (int eye = 0; eye < static_cast<int>(viewCount) && eye < 2; ++eye) {
+                    const XrQuaternionf& eq = views[eye].pose.orientation;
+                    const float qLenSq = eq.x * eq.x + eq.y * eq.y + eq.z * eq.z + eq.w * eq.w;
+                    eyePoseUsable[eye] = orientationValid && qLenSq > 0.5f && g_framesSincePoseLock >= kPoseSettleFrames;
+                    if (eyePoseUsable[eye])
+                        eyeMat[eye] = QuaternionToMat3(eq.x, eq.y, eq.z, eq.w);
+                }
+
+                bool recenteredThisFrame = g_recenterRequested.exchange(false, std::memory_order_acquire);
+                if (recenteredThisFrame) {
                     g_haveEyeReference[0] = false;
                     g_haveEyeReference[1] = false;
-                    Log_Printf("XRBridge: recentering - forward is now wherever the headset faces (yaw only)");
+                    ResetDashboardCompensation();
+                    g_pendingSystemRecenter = false;
+                    g_pendingSystemRecenterTime = 0;
                 }
+
+                // Compensate temporary OVRAS / SteamVR STAGE rotation and origin shifts when
+                // opening the SteamVR dashboard so gameplay views, hands, and trackers never
+                // snap or stretch across the map. Raw views[eye].pose stays untouched for xrEndFrame.
+                if (!recenteredThisFrame && eyePoseUsable[0] && g_haveEyeReference[0]) {
+                    const Mat3 curYawRef = YawOnlyReference(eyeMat[0]);
+                    const float curMidPos[3] = {
+                        (eyePos[0][0] + eyePos[rightIdx][0]) * 0.5f,
+                        (eyePos[0][1] + eyePos[rightIdx][1]) * 0.5f,
+                        (eyePos[0][2] + eyePos[rightIdx][2]) * 0.5f
+                    };
+                    const int curState = g_xrSessionState.load(std::memory_order_relaxed);
+                    const ULONGLONG nowDash = GetTickCount64();
+
+                    if (g_dashCompActive) {
+                        DashCompState curComp{};
+                        curComp.active = true;
+                        curComp.q = g_dashCompQ;
+                        std::memcpy(curComp.visOrigin, g_dashVisPosOrigin, sizeof(curComp.visOrigin));
+                        std::memcpy(curComp.focusOrigin, g_dashFocusPosOrigin, sizeof(curComp.focusOrigin));
+
+                        const Mat3 compYawRef = Mat3Multiply(curYawRef, g_dashCompQ);
+                        float compMidPos[3] = { curMidPos[0], curMidPos[1], curMidPos[2] };
+                        ApplyDashCompTransform(curComp, compMidPos, nullptr);
+
+                        const float errYawRaw = YawAngleDiffDeg(curYawRef, g_lastCompYawRef);
+                        const float errYawComp = YawAngleDiffDeg(compYawRef, g_lastCompYawRef);
+                        const float errPosRaw = Dist3D(curMidPos, g_lastCompPos);
+                        const float errPosComp = Dist3D(compMidPos, g_lastCompPos);
+
+                        const bool yawCloserRaw = (errYawRaw + 5.0f < errYawComp);
+                        const bool posCloserRaw = positionValid && g_havePrevRawPos && (errPosRaw + 0.25f < errPosComp);
+                        const bool yawOkRaw = (errYawRaw <= errYawComp + 5.0f);
+                        const bool posOkRaw = !positionValid || !g_havePrevRawPos || (errPosRaw <= errPosComp + 0.25f);
+                        const bool restored = (yawCloserRaw && posOkRaw) || (posCloserRaw && yawOkRaw);
+
+                        bool timedOut = false;
+                        if (curState == XR_SESSION_STATE_FOCUSED) {
+                            if (!g_dashReturnFocusedMs)
+                                g_dashReturnFocusedMs = nowDash;
+                            timedOut = (nowDash - g_dashReturnFocusedMs > 500);
+                        } else {
+                            g_dashReturnFocusedMs = 0;
+                        }
+
+                        if (restored || timedOut) {
+                            g_dashCompActive = false;
+                            g_dashReturnFocusedMs = 0;
+                            Log_Printf("XRBridge: dashboard closed and STAGE restored (%s) - resumed native pose",
+                                restored ? "matched" : "timeout");
+                        }
+                    } else {
+                        g_dashReturnFocusedMs = 0;
+                        if (g_havePrevRaw && curState != XR_SESSION_STATE_FOCUSED) {
+                            const float dYaw = YawAngleDiffDeg(curYawRef, g_prevRawYawRef);
+                            const float dPos = (positionValid && g_havePrevRawPos)
+                                ? Dist3D(curMidPos, g_prevRawPos)
+                                : 0.0f;
+                            if (dYaw > 8.0f || dPos > 0.25f) {
+                                g_dashCompQ = Mat3Multiply(Mat3Transpose(curYawRef), g_prevRawYawRef);
+                                if (positionValid && g_havePrevRawPos) {
+                                    std::memcpy(g_dashVisPosOrigin, curMidPos, sizeof(g_dashVisPosOrigin));
+                                    std::memcpy(g_dashFocusPosOrigin, g_prevRawPos, sizeof(g_dashFocusPosOrigin));
+                                    std::memcpy(g_lastCompPos, g_prevRawPos, sizeof(g_lastCompPos));
+                                } else {
+                                    std::memset(g_dashVisPosOrigin, 0, sizeof(g_dashVisPosOrigin));
+                                    std::memset(g_dashFocusPosOrigin, 0, sizeof(g_dashFocusPosOrigin));
+                                    std::memset(g_lastCompPos, 0, sizeof(g_lastCompPos));
+                                }
+                                g_lastCompYawRef = g_prevRawYawRef;
+                                g_dashCompActive = true;
+                                g_dashReturnFocusedMs = 0;
+                                Log_Printf("XRBridge: dashboard STAGE shift detected (dYaw=%.1f deg, dPos=%.2f m) - "
+                                           "holding gameplay orientation",
+                                    dYaw, dPos);
+                            }
+                        }
+                    }
+
+                    g_prevRawYawRef = curYawRef;
+                    g_havePrevRaw = true;
+                    if (positionValid) {
+                        std::memcpy(g_prevRawPos, curMidPos, sizeof(g_prevRawPos));
+                        g_havePrevRawPos = true;
+                    }
+
+                    if (g_pendingSystemRecenter && curState == XR_SESSION_STATE_FOCUSED
+                        && positionValid && eyePoseUsable[0] && !g_dashCompActive) {
+                        if (g_pendingSystemRecenterDelayFrames > 0) {
+                            --g_pendingSystemRecenterDelayFrames;
+                        } else if (g_pendingSystemRecenterTime == 0
+                            || frameState.predictedDisplayTime >= g_pendingSystemRecenterTime
+                            || (nowDash - g_pendingSystemRecenterMs > 300)) {
+                            g_pendingSystemRecenter = false;
+                            g_pendingSystemRecenterTime = 0;
+                            recenteredThisFrame = true;
+                            g_haveEyeReference[0] = false;
+                            g_haveEyeReference[1] = false;
+                            ResetDashboardCompensation();
+                            Log_Printf("XRBridge: applying OpenXR LOCAL system recenter (height, roomscale, forward)");
+                        }
+                    }
+
+                    if (!recenteredThisFrame) {
+                        DashCompState pubComp{};
+                        if (g_dashCompActive) {
+                            pubComp.active = true;
+                            pubComp.q = g_dashCompQ;
+                            std::memcpy(pubComp.visOrigin, g_dashVisPosOrigin, sizeof(pubComp.visOrigin));
+                            std::memcpy(pubComp.focusOrigin, g_dashFocusPosOrigin, sizeof(pubComp.focusOrigin));
+                        }
+                        AcquireSRWLockExclusive(&g_dashCompLock);
+                        g_dashCompPublished = pubComp;
+                        ReleaseSRWLockExclusive(&g_dashCompLock);
+
+                        if (g_dashCompActive) {
+                            for (int eye = 0; eye < static_cast<int>(viewCount) && eye < 2; ++eye) {
+                                ApplyDashCompTransform(pubComp,
+                                    positionValid ? eyePos[eye] : nullptr,
+                                    eyePoseUsable[eye] ? eyeMat[eye].m : nullptr);
+                            }
+                            g_lastCompYawRef = YawOnlyReference(eyeMat[0]);
+                            if (positionValid) {
+                                for (int c = 0; c < 3; ++c)
+                                    g_lastCompPos[c] = (eyePos[0][c] + eyePos[rightIdx][c]) * 0.5f;
+                            }
+                        }
+                    }
+                }
+
+                // Sync controllers AFTER updating g_dashCompPublished so hands/trackers share
+                // the exact same compensated STAGE frame as the HMD eyes.
+                XrInput_Sync(g_xrSession, g_xrLocalSpace, frameState.predictedDisplayTime);
+                syncedInputThisFrame = true;
+
                 for (int eye = 0; eye < static_cast<int>(viewCount); ++eye) {
-                    next[eye].positionMeters[0] = views[eye].pose.position.x;
-                    next[eye].positionMeters[1] = views[eye].pose.position.y;
-                    next[eye].positionMeters[2] = views[eye].pose.position.z;
+                    if (positionValid) {
+                        const float px = eyePos[eye][0];
+                        const float py = eyePos[eye][1];
+                        const float pz = eyePos[eye][2];
+                        const bool isZero = (std::fabs(px) < 1e-4f && std::fabs(py) < 1e-4f && std::fabs(pz) < 1e-4f);
+                        if (!isZero || g_framesSincePoseLock < kPoseSettleFrames) {
+                            next[eye].positionMeters[0] = px;
+                            next[eye].positionMeters[1] = py;
+                            next[eye].positionMeters[2] = pz;
+                        }
+                    }
 
                     const XrQuaternionf& q = views[eye].pose.orientation;
-                    // Belt-and-suspenders on top of orientationValid: this
-                    // runtime (VirtualDesktopXR) has been observed to
-                    // report viewStateFlags claiming BOTH
-                    // ORIENTATION_VALID and ORIENTATION_TRACKED on the very
-                    // first xrLocateViews call after xrBeginSession while
-                    // still handing back an all-zero quaternion (0,0,0,0) -
-                    // not a real rotation at all (a genuine unit quaternion
-                    // always has length 1; QuaternionToMat3 of an all-zero
-                    // input produces a REFLECTION matrix, determinant -1,
-                    // not a rotation). Capturing that as a reference
-                    // permanently corrupts every subsequent frame's delta
-                    // for that eye - confirmed as the real root cause of
-                    // the observed "one eye cockeyed" bug (requiring the
-                    // TRACKED bit alone, tried first, did NOT catch this -
-                    // the flags themselves lie in this specific case).
-                    // Don't trust the flags alone; sanity-check the data.
-                    const float qLenSq = q.x * q.x + q.y * q.y + q.z * q.z + q.w * q.w;
-                    const bool poseUsable = orientationValid && qLenSq > 0.5f && g_framesSincePoseLock >= kPoseSettleFrames;
+                    const bool poseUsable = eyePoseUsable[eye];
 
                     if (poseUsable) {
-                        // Recenter-on-enable, per eye - see
-                        // g_haveEyeReference's declaration. Mirrors the old
-                        // OpenVR bridge's single shared head-delta
-                        // computation (hmdNow * transpose(reference)), just
-                        // done twice, once per eye, so any real per-eye
-                        // toe-in the runtime reports survives into the
-                        // delta instead of being cancelled out by a shared
-                        // reference.
-                        const Mat3 nowMat = QuaternionToMat3(q.x, q.y, q.z, q.w);
+                        const Mat3 nowMat = eyeMat[eye];
                         if (!g_haveEyeReference[eye]) {
                             g_eyeReference[eye] = YawOnlyReference(nowMat);
                             g_haveEyeReference[eye] = true;
@@ -2038,6 +2451,7 @@ void XrSubmitOneFrame()
                         // every 30th frame indefinitely so a longer test
                         // run shows the trend instead of just the opening
                         // burst.
+#if RE5VR_DIAGNOSTICS
                         ++g_deltaLogCount[eye];
                         if (g_deltaLogCount[eye] <= 20 || g_deltaLogCount[eye] % 30 == 0) {
                             float trace = delta.m[0] + delta.m[4] + delta.m[8];
@@ -2050,6 +2464,7 @@ void XrSubmitOneFrame()
                                 delta.m[3], delta.m[4], delta.m[5],
                                 delta.m[6], delta.m[7], delta.m[8]);
                         }
+#endif
                     } else if (!g_haveEyeReference[eye]) {
                         // No reference yet and this frame's orientation
                         // isn't trustworthy either - report identity rather
@@ -2088,22 +2503,404 @@ void XrSubmitOneFrame()
                 // once per game frame, by an amount that grows with head
                 // speed: jitter when you turn your head, nothing when you sit
                 // still, and nothing when the stick does the turning.
+                // Quest 3 Inside-Out Upper Body Tracking (XR_FB_body_tracking + 3-point biomechanical estimator):
+                XRBridgeUpperBodyPose nextUb = {};
+                if (g_xrBodyTracker != XR_NULL_HANDLE && g_xrLocateBodyJointsFB != nullptr) {
+                    XrBodyJointLocationFB btJoints[XR_BODY_JOINT_COUNT_FB] = {};
+                    XrBodyJointLocationsFB btLocations{ XR_TYPE_BODY_JOINT_LOCATIONS_FB };
+                    btLocations.jointCount = XR_BODY_JOINT_COUNT_FB;
+                    btLocations.jointLocations = btJoints;
+                    XrBodyJointsLocateInfoFB btLocateInfo{ XR_TYPE_BODY_JOINTS_LOCATE_INFO_FB };
+                    btLocateInfo.baseSpace = g_xrLocalSpace;
+                    btLocateInfo.time = frameState.predictedDisplayTime;
+                    if (XR_SUCCEEDED(g_xrLocateBodyJointsFB(g_xrBodyTracker, &btLocateInfo, &btLocations)) && btLocations.isActive) {
+                        nextUb.active = true;
+                        nextUb.hardwareTracked = true;
+                        nextUb.confidence = btLocations.confidence;
+                        const auto readJoint = [&](XrBodyJointFB j, bool& haveOut, float outPos[3]) {
+                            if ((btJoints[j].locationFlags & XR_SPACE_LOCATION_POSITION_VALID_BIT) != 0) {
+                                outPos[0] = btJoints[j].pose.position.x;
+                                outPos[1] = btJoints[j].pose.position.y;
+                                outPos[2] = btJoints[j].pose.position.z;
+                                VRBridge_ApplyDashboardStageComp(outPos, nullptr);
+                                haveOut = true;
+                            }
+                        };
+                        readJoint(XR_BODY_JOINT_NECK_FB, nextUb.haveNeck, nextUb.neckMeters);
+                        readJoint(XR_BODY_JOINT_CHEST_FB, nextUb.haveChest, nextUb.chestMeters);
+                        readJoint(XR_BODY_JOINT_HIPS_FB, nextUb.haveHips, nextUb.hipsMeters);
+                        readJoint(XR_BODY_JOINT_LEFT_SHOULDER_FB, nextUb.haveClav[0], nextUb.clavMeters[0]);
+                        readJoint(XR_BODY_JOINT_RIGHT_SHOULDER_FB, nextUb.haveClav[1], nextUb.clavMeters[1]);
+                        readJoint(XR_BODY_JOINT_LEFT_ARM_UPPER_FB, nextUb.haveShoulder[0], nextUb.shoulderMeters[0]);
+                        readJoint(XR_BODY_JOINT_RIGHT_ARM_UPPER_FB, nextUb.haveShoulder[1], nextUb.shoulderMeters[1]);
+                        readJoint(XR_BODY_JOINT_LEFT_ARM_LOWER_FB, nextUb.haveElbow[0], nextUb.elbowMeters[0]);
+                        readJoint(XR_BODY_JOINT_RIGHT_ARM_LOWER_FB, nextUb.haveElbow[1], nextUb.elbowMeters[1]);
+                        readJoint(XR_BODY_JOINT_LEFT_HAND_WRIST_FB, nextUb.haveWrist[0], nextUb.wristMeters[0]);
+                        readJoint(XR_BODY_JOINT_RIGHT_HAND_WRIST_FB, nextUb.haveWrist[1], nextUb.wristMeters[1]);
+                    }
+                }
+
+                // OpenXR Vive Trackers (XR_HTCX_vive_tracker_interaction):
+                // Works seamlessly across SteamLink, SteamVR (physical Vive Trackers), and Virtual Desktop ("Emulate Vive Trackers").
+                {
+                    auto readViveTracker = [&](XrTrackerRole role, bool& haveOut, float outPos[3],
+                        bool* haveRotOut = nullptr, float outRot[9] = nullptr) {
+                        XrHandPose tp = {};
+                        if (XrInput_GetTrackerPose(role, tp)) {
+                            outPos[0] = tp.posMeters[0];
+                            outPos[1] = tp.posMeters[1];
+                            outPos[2] = tp.posMeters[2];
+                            haveOut = true;
+                            if (haveRotOut && outRot) {
+                                const float rLen = tp.rot[0] * tp.rot[0] + tp.rot[1] * tp.rot[1] + tp.rot[2] * tp.rot[2];
+                                if (rLen > 0.5f) {
+                                    std::memcpy(outRot, tp.rot, sizeof(float) * 9);
+                                    *haveRotOut = true;
+                                }
+                            }
+                            nextUb.active = true;
+                            nextUb.hardwareTracked = true;
+                            if (nextUb.confidence < 1.0f)
+                                nextUb.confidence = 1.0f;
+                        }
+                    };
+                    readViveTracker(kTrackerChest, nextUb.haveChest, nextUb.chestMeters);
+                    readViveTracker(kTrackerWaist, nextUb.haveHips, nextUb.hipsMeters, &nextUb.haveHipsRot, nextUb.hipsRot);
+                    readViveTracker(kTrackerLeftShoulder, nextUb.haveShoulder[0], nextUb.shoulderMeters[0]);
+                    readViveTracker(kTrackerRightShoulder, nextUb.haveShoulder[1], nextUb.shoulderMeters[1]);
+                    readViveTracker(kTrackerLeftElbow, nextUb.haveElbow[0], nextUb.elbowMeters[0]);
+                    readViveTracker(kTrackerRightElbow, nextUb.haveElbow[1], nextUb.elbowMeters[1]);
+                    readViveTracker(kTrackerLeftFoot, nextUb.haveFoot[0], nextUb.footMeters[0], nullptr, nextUb.footRot[0]);
+                    readViveTracker(kTrackerRightFoot, nextUb.haveFoot[1], nextUb.footMeters[1], nullptr, nextUb.footRot[1]);
+                    readViveTracker(kTrackerLeftKnee, nextUb.haveKnee[0], nextUb.kneeMeters[0]);
+                    readViveTracker(kTrackerRightKnee, nextUb.haveKnee[1], nextUb.kneeMeters[1]);
+                }
+
+                // Synthesize / complete upper-body joints with Quest 3 inside-out biomechanical estimator:
+                {
+                    const int rightEyeIdx = (viewCount >= 2) ? 1 : 0;
+                    const float headPos[3] = {
+                        (eyePos[0][0] + eyePos[rightEyeIdx][0]) * 0.5f,
+                        (eyePos[0][1] + eyePos[rightEyeIdx][1]) * 0.5f,
+                        (eyePos[0][2] + eyePos[rightEyeIdx][2]) * 0.5f
+                    };
+                    const Mat3& headMat = eyeMat[0];
+                    const float headRight[3] = { headMat.m[0], headMat.m[1], headMat.m[2] };
+                    const float headUp[3] = { headMat.m[3], headMat.m[4], headMat.m[5] };
+                    const float headFwd[3] = { headMat.m[6], headMat.m[7], headMat.m[8] };
+
+                    const Mat3 yawRef = YawOnlyReference(headMat);
+                    const float flatRight[3] = { yawRef.m[0], 0.0f, yawRef.m[2] };
+                    const float flatUp[3] = { 0.0f, 1.0f, 0.0f };
+                    const float flatFwd[3] = { yawRef.m[6], 0.0f, yawRef.m[8] };
+
+                    nextUb.active = true;
+                    if (!nextUb.haveNeck) {
+                        // Cervical neck pivot (C7/T1): subtract rotated head offsets along headFwd/headUp
+                        // so pitching up to look at the sky keeps the neck pivot stationary instead of
+                        // sinking/pulling backward and inflating virtual hand reach.
+                        for (int i = 0; i < 3; ++i)
+                            nextUb.neckMeters[i] = headPos[i] - headFwd[i] * 0.09f - headUp[i] * 0.14f;
+                        nextUb.haveNeck = true;
+                    }
+                    // Upright-equivalent head anchor relative to the stationary cervical neck pivot:
+                    // reconstructs where eyes sit when head is level at the current body yaw.
+                    for (int i = 0; i < 3; ++i)
+                        nextUb.uprightHeadMeters[i] = nextUb.neckMeters[i] + flatFwd[i] * 0.09f + flatUp[i] * 0.14f;
+
+                    // Estimate horizontal chest & waist orientation by fusing:
+                    // 1) Hardware trackers (XR_FB_body_tracking or Vive Chest/Waist/Shoulder/Elbow trackers)
+                    // 2) Quest 3 inside-out biomechanical estimator (shoulder-to-hand bearings + controller forward axes),
+                    //    DECOUPLED from pure head turns within a +/-50 deg anatomical neck rotation zone!
+                    static bool s_haveTorsoState = false;
+                    static float s_torsoFwd[2] = { 0.0f, -1.0f };
+                    static float s_waistFwd[2] = { 0.0f, -1.0f };
+                    if (!s_haveTorsoState || !g_haveEyeReference[0]) {
+                        s_torsoFwd[0] = flatFwd[0];
+                        s_torsoFwd[1] = flatFwd[2];
+                        s_waistFwd[0] = flatFwd[0];
+                        s_waistFwd[1] = flatFwd[2];
+                        s_haveTorsoState = true;
+                    }
+                    const float curRight[2] = { -s_torsoFwd[1], s_torsoFwd[0] };
+
+                    XrHandPose hp[2] = {};
+                    const bool haveHand[2] = { XrInput_GetHandPose(0, hp[0]), XrInput_GetHandPose(1, hp[1]) };
+                    float wantFwdX = 0.0f, wantFwdZ = 0.0f;
+                    bool haveTorsoCue = false;
+
+                    // 1) Hardware shoulder / elbow / chest / waist trackers:
+                    if (nextUb.hardwareTracked && nextUb.haveShoulder[0] && nextUb.haveShoulder[1]) {
+                        const float sx = nextUb.shoulderMeters[1][0] - nextUb.shoulderMeters[0][0];
+                        const float sz = nextUb.shoulderMeters[1][2] - nextUb.shoulderMeters[0][2];
+                        const float sLen = std::sqrt(sx * sx + sz * sz);
+                        if (sLen > 0.10f) {
+                            const float tfx = sz / sLen, tfz = -sx / sLen;
+                            wantFwdX += tfx * 2.5f;
+                            wantFwdZ += tfz * 2.5f;
+                            haveTorsoCue = true;
+                        }
+                    } else if (nextUb.hardwareTracked && nextUb.haveElbow[0] && nextUb.haveElbow[1]) {
+                        const float ex = nextUb.elbowMeters[1][0] - nextUb.elbowMeters[0][0];
+                        const float ez = nextUb.elbowMeters[1][2] - nextUb.elbowMeters[0][2];
+                        const float eLen = std::sqrt(ex * ex + ez * ez);
+                        if (eLen > 0.12f) {
+                            const float tfx = ez / eLen, tfz = -ex / eLen;
+                            if (tfx * s_torsoFwd[0] + tfz * s_torsoFwd[1] > 0.0f) {
+                                wantFwdX += tfx * 1.5f;
+                                wantFwdZ += tfz * 1.5f;
+                                haveTorsoCue = true;
+                            }
+                        }
+                    }
+                    XrHandPose chestTp = {}, waistTp = {};
+                    const bool haveChestTracker = XrInput_GetTrackerPose(kTrackerChest, chestTp);
+                    const bool haveWaistTracker = XrInput_GetTrackerPose(kTrackerWaist, waistTp);
+                    if (haveChestTracker) {
+                        float tx = chestTp.rot[6], tz = chestTp.rot[8];
+                        const float tLen = std::sqrt(tx * tx + tz * tz);
+                        if (tLen > 0.1f) {
+                            tx /= tLen; tz /= tLen;
+                            if (tx * s_torsoFwd[0] + tz * s_torsoFwd[1] < 0.0f) { tx = -tx; tz = -tz; }
+                            wantFwdX += tx * 3.0f;
+                            wantFwdZ += tz * 3.0f;
+                            haveTorsoCue = true;
+                        }
+                    }
+
+                    // 2) Upper-body torso alignment:
+                    // When dedicated hardware chest trackers are present, use their authoritative orientation.
+                    // Without hardware trackers, maintain torso orientation independently from head turns (+/- 50 deg neck deadzone).
+                    // Turning your head left/right within 50 deg does NOT rotate the torso, shoulders, or hands!
+                    // If the head turns past 50 deg, the torso smoothly follows the excess turn.
+                    // And hands never drag the torso, eliminating lateral deadzones completely.
+                    if (!haveChestTracker) {
+                        // Neck deadzone (20 deg): Head glances do NOT immediately rotate the chest,
+                        // but deliberate head turns past 20 deg smoothly pull the chest along without sluggish delay.
+                        // Controllers NEVER steer the chest, ensuring hands move 100% independently from the torso.
+                        const float dotHT = std::clamp(flatFwd[0] * s_torsoFwd[0] + flatFwd[2] * s_torsoFwd[1], -1.0f, 1.0f);
+                        const float crossHT = flatFwd[0] * s_torsoFwd[1] - flatFwd[2] * s_torsoFwd[0];
+                        const float neckAngleRad = std::atan2(crossHT, dotHT);
+                        constexpr float kMaxNeckRad = 20.0f * 3.1415926535f / 180.0f;
+                        if (std::fabs(neckAngleRad) > kMaxNeckRad) {
+                            const float excess = (neckAngleRad > 0.0f) ? (neckAngleRad - kMaxNeckRad) : (neckAngleRad + kMaxNeckRad);
+                            const float ce = std::cos(excess), se = std::sin(excess);
+                            const float nx = s_torsoFwd[0] * ce + s_torsoFwd[1] * se;
+                            const float nz = -s_torsoFwd[0] * se + s_torsoFwd[1] * ce;
+                            s_torsoFwd[0] = nx;
+                            s_torsoFwd[1] = nz;
+                        }
+                    }
+
+                    // 4) Waist / Hips forward:
+                    if (haveWaistTracker) {
+                        float wx = waistTp.rot[6], wz = waistTp.rot[8];
+                        const float wLen = std::sqrt(wx * wx + wz * wz);
+                        if (wLen > 0.1f) {
+                            wx /= wLen; wz /= wLen;
+                            if (wx * s_torsoFwd[0] + wz * s_torsoFwd[1] < 0.0f) { wx = -wx; wz = -wz; }
+                            s_waistFwd[0] = wx;
+                            s_waistFwd[1] = wz;
+                        }
+                    } else {
+                        // Smoothly follow chest with a natural 15-deg waist-to-chest twist allowance:
+                        s_waistFwd[0] += (s_torsoFwd[0] - s_waistFwd[0]) * 0.15f;
+                        s_waistFwd[1] += (s_torsoFwd[1] - s_waistFwd[1]) * 0.15f;
+                        const float wLen = std::sqrt(s_waistFwd[0] * s_waistFwd[0] + s_waistFwd[1] * s_waistFwd[1]);
+                        if (wLen > 1e-4f) {
+                            s_waistFwd[0] /= wLen;
+                            s_waistFwd[1] /= wLen;
+                        }
+                        const float dotWT = std::clamp(s_torsoFwd[0] * s_waistFwd[0] + s_torsoFwd[1] * s_waistFwd[1], -1.0f, 1.0f);
+                        const float crossWT = s_torsoFwd[0] * s_waistFwd[1] - s_torsoFwd[1] * s_waistFwd[0];
+                        const float twistRad = std::atan2(crossWT, dotWT);
+                        constexpr float kMaxTwistRad = 18.0f * 3.1415926535f / 180.0f;
+                        if (std::fabs(twistRad) > kMaxTwistRad) {
+                            const float ex = (twistRad > 0.0f) ? (twistRad - kMaxTwistRad) : (twistRad + kMaxTwistRad);
+                            const float ce = std::cos(ex), se = std::sin(ex);
+                            const float nx = s_waistFwd[0] * ce + s_waistFwd[1] * se;
+                            const float nz = -s_waistFwd[0] * se + s_waistFwd[1] * ce;
+                            s_waistFwd[0] = nx;
+                            s_waistFwd[1] = nz;
+                        }
+                    }
+
+                    nextUb.chestForward[0] = s_torsoFwd[0];
+                    nextUb.chestForward[1] = 0.0f;
+                    nextUb.chestForward[2] = s_torsoFwd[1];
+                    nextUb.chestRight[0] = -nextUb.chestForward[2];
+                    nextUb.chestRight[1] = 0.0f;
+                    nextUb.chestRight[2] = nextUb.chestForward[0];
+
+                    if (g_haveEyeReference[0]) {
+                        const Mat3& ref = g_eyeReference[0];
+                        const float tRight = nextUb.chestForward[0] * ref.m[0] + nextUb.chestForward[2] * ref.m[2];
+                        const float tFwd = nextUb.chestForward[0] * ref.m[6] + nextUb.chestForward[2] * ref.m[8];
+                        nextUb.torsoYawDeg = std::atan2(tRight, tFwd) * (180.0f / 3.1415926535f);
+
+                        const float wRight = s_waistFwd[0] * ref.m[0] + s_waistFwd[1] * ref.m[2];
+                        const float wFwd = s_waistFwd[0] * ref.m[6] + s_waistFwd[1] * ref.m[8];
+                        nextUb.waistYawDeg = std::atan2(wRight, wFwd) * (180.0f / 3.1415926535f);
+                    }
+
+                    if (!nextUb.haveChest) {
+                        for (int i = 0; i < 3; ++i)
+                            nextUb.chestMeters[i] = nextUb.neckMeters[i] - flatUp[i] * 0.16f - nextUb.chestForward[i] * 0.02f;
+                        nextUb.haveChest = true;
+                    }
+                    if (!nextUb.haveHips) {
+                        // Inside-out pelvis/waist estimation: slightly behind chest along chestForward so leaning
+                        // the head/chest hinges from a stable anatomical waist below the chest:
+                        for (int i = 0; i < 3; ++i)
+                            nextUb.hipsMeters[i] = nextUb.chestMeters[i] - flatUp[i] * 0.36f - nextUb.chestForward[i] * 0.02f;
+                        nextUb.haveHips = true;
+                    }
+
+                    for (int h = 0; h < 2; ++h) {
+                        const float sideSign = (h == 0) ? -1.0f : 1.0f;
+                        if (!nextUb.haveClav[h]) {
+                            for (int i = 0; i < 3; ++i) {
+                                nextUb.clavMeters[h][i] = nextUb.neckMeters[i]
+                                    + nextUb.chestRight[i] * (sideSign * 0.045f)
+                                    - flatUp[i] * 0.05f
+                                    + nextUb.chestForward[i] * 0.02f;
+                            }
+                            nextUb.haveClav[h] = true;
+                        }
+                        if (!nextUb.haveShoulder[h]) {
+                            float baseShoulder[3];
+                            for (int i = 0; i < 3; ++i) {
+                                baseShoulder[i] = nextUb.neckMeters[i]
+                                    + nextUb.chestRight[i] * (sideSign * 0.185f)
+                                    - flatUp[i] * 0.07f
+                                    + nextUb.chestForward[i] * 0.01f;
+                            }
+                            if (nextUb.haveElbow[h]) {
+                                // When an Elbow Vive Tracker is active without a dedicated Shoulder Tracker,
+                                // drive scapular protraction & shrug directly from the tracked upper-arm vector:
+                                float toElbow[3] = {
+                                    nextUb.elbowMeters[h][0] - baseShoulder[0],
+                                    nextUb.elbowMeters[h][1] - baseShoulder[1],
+                                    nextUb.elbowMeters[h][2] - baseShoulder[2]
+                                };
+                                const float dist = std::sqrt(toElbow[0] * toElbow[0] + toElbow[1] * toElbow[1] + toElbow[2] * toElbow[2]);
+                                if (dist > 0.15f) {
+                                    const float protract = (std::min)((dist - 0.15f) * 0.18f, 0.045f) / dist;
+                                    baseShoulder[0] += toElbow[0] * protract;
+                                    baseShoulder[1] += toElbow[1] * protract * 0.70f;
+                                    baseShoulder[2] += toElbow[2] * protract;
+                                }
+                            } else if (haveHand[h]) {
+                                // Scapular protraction & elevation when reaching:
+                                float toHand[3] = {
+                                    hp[h].posMeters[0] - baseShoulder[0],
+                                    hp[h].posMeters[1] - baseShoulder[1],
+                                    hp[h].posMeters[2] - baseShoulder[2]
+                                };
+                                const float dist = std::sqrt(toHand[0] * toHand[0] + toHand[1] * toHand[1] + toHand[2] * toHand[2]);
+                                if (dist > 0.25f) {
+                                    const float protract = (std::min)((dist - 0.25f) * 0.10f, 0.045f) / dist;
+                                    baseShoulder[0] += toHand[0] * protract;
+                                    baseShoulder[1] += toHand[1] * protract * 0.65f;
+                                    baseShoulder[2] += toHand[2] * protract;
+                                }
+                            }
+                            std::memcpy(nextUb.shoulderMeters[h], baseShoulder, sizeof(baseShoulder));
+                            nextUb.haveShoulder[h] = true;
+                        }
+                        if (!nextUb.haveWrist[h] && haveHand[h]) {
+                            std::memcpy(nextUb.wristMeters[h], hp[h].posMeters, sizeof(hp[h].posMeters));
+                            nextUb.haveWrist[h] = true;
+                        }
+                        if (!nextUb.haveElbow[h] && haveHand[h] && nextUb.haveShoulder[h]) {
+                            const float* S = nextUb.shoulderMeters[h];
+                            const float* W = hp[h].posMeters;
+                            float sw[3] = { W[0] - S[0], W[1] - S[1], W[2] - S[2] };
+                            const float swLen = std::sqrt(sw[0] * sw[0] + sw[1] * sw[1] + sw[2] * sw[2]);
+                            if (swLen > 0.04f) {
+                                const float dir[3] = { sw[0] / swLen, sw[1] / swLen, sw[2] / swLen };
+                                constexpr float kL1 = 0.30f;
+                                constexpr float kL2 = 0.28f;
+                                const float d = (std::min)((std::max)(swLen, 0.06f), kL1 + kL2 - 0.005f);
+                                const float a = (kL1 * kL1 - kL2 * kL2 + d * d) / (2.0f * d);
+                                const float hSq = (std::max)(0.0f, kL1 * kL1 - a * a);
+                                const float hHeight = std::sqrt(hSq);
+
+                                // Controller orientation cues for natural inside-out elbow flare:
+                                const float ctrlRight[3] = { hp[h].rot[0], hp[h].rot[1], hp[h].rot[2] };
+                                const float ctrlUp[3] = { hp[h].rot[3], hp[h].rot[4], hp[h].rot[5] };
+                                float pole[3] = {
+                                    -flatUp[0] + nextUb.chestRight[0] * (sideSign * 0.42f) - nextUb.chestForward[0] * 0.25f
+                                        - ctrlUp[0] * 0.30f + ctrlRight[0] * (sideSign * 0.20f),
+                                    -flatUp[1] + nextUb.chestRight[1] * (sideSign * 0.42f) - nextUb.chestForward[1] * 0.25f
+                                        - ctrlUp[1] * 0.30f + ctrlRight[1] * (sideSign * 0.20f),
+                                    -flatUp[2] + nextUb.chestRight[2] * (sideSign * 0.42f) - nextUb.chestForward[2] * 0.25f
+                                        - ctrlUp[2] * 0.30f + ctrlRight[2] * (sideSign * 0.20f)
+                                };
+                                const float along = pole[0] * dir[0] + pole[1] * dir[1] + pole[2] * dir[2];
+                                float perp[3] = { pole[0] - dir[0] * along, pole[1] - dir[1] * along, pole[2] - dir[2] * along };
+                                const float pLen = std::sqrt(perp[0] * perp[0] + perp[1] * perp[1] + perp[2] * perp[2]);
+                                if (pLen > 1e-4f) {
+                                    perp[0] /= pLen; perp[1] /= pLen; perp[2] /= pLen;
+                                } else {
+                                    perp[0] = nextUb.chestRight[0] * sideSign;
+                                    perp[1] = -0.7f;
+                                    perp[2] = nextUb.chestRight[2] * sideSign;
+                                }
+                                for (int i = 0; i < 3; ++i)
+                                    nextUb.elbowMeters[h][i] = S[i] + dir[i] * a + perp[i] * hHeight;
+                                nextUb.haveElbow[h] = true;
+                            }
+                        }
+                    }
+                }
+
+                XRBridgeHandSnapshot nextHands[2] = {};
+                for (int h = 0; h < 2; ++h) {
+                    XrHandPose hpSnap = {};
+                    if (XrInput_GetHandPose(h, hpSnap)) {
+                        nextHands[h].valid = true;
+                        std::memcpy(nextHands[h].posMeters, hpSnap.posMeters, sizeof(nextHands[h].posMeters));
+                        std::memcpy(nextHands[h].rot, hpSnap.rot, sizeof(nextHands[h].rot));
+                    }
+                }
+
                 AcquireSRWLockExclusive(&g_eyeViewsLock);
                 std::memcpy(g_eyeViews, next, sizeof(g_eyeViews));
+                std::memcpy(g_eyeViewHands, nextHands, sizeof(g_eyeViewHands));
+                g_upperBodyPose = nextUb;
                 g_eyeViewsPoseId = poseId;
                 g_haveEyeViews = true;
                 // The frame the deltas are measured against, published with
-                // them (2026-09-17). Arm IK needs it: a controller's position
-                // arrives in the runtime's raw tracking space, where forward is
-                // wherever the play space was set up, while everything the mod
-                // does downstream is in the recentred frame. Expressing an
-                // offset in these three rows is what puts the two in step.
+                // them. Up must be strictly gravity-aligned (0, 1, 0) so that
+                // turning or pitching the head can never tilt or shift the physical floor.
                 if (g_haveEyeReference[kEyeLeft]) {
-                    std::memcpy(g_trackingFrame, g_eyeReference[kEyeLeft].m, sizeof(g_trackingFrame));
+                    const float* m = g_eyeReference[kEyeLeft].m;
+                    float fwdX = m[6], fwdZ = m[8];
+                    float fwdLen = std::sqrt(fwdX * fwdX + fwdZ * fwdZ);
+                    if (fwdLen < 1e-4f) {
+                        fwdX = 0.0f; fwdZ = -1.0f; fwdLen = 1.0f;
+                    }
+                    fwdX /= fwdLen;
+                    fwdZ /= fwdLen;
+                    // In OpenXR: +X right, +Y up, -Z forward.
+                    // Right vector perpendicular to horizontal forward:
+                    const float rgtX = -fwdZ;
+                    const float rgtZ = fwdX;
+                    g_trackingFrame[0] = rgtX; g_trackingFrame[1] = 0.0f; g_trackingFrame[2] = rgtZ;
+                    g_trackingFrame[3] = 0.0f; g_trackingFrame[4] = 1.0f; g_trackingFrame[5] = 0.0f;
+                    g_trackingFrame[6] = fwdX; g_trackingFrame[7] = 0.0f; g_trackingFrame[8] = fwdZ;
                     g_haveTrackingFrame = true;
                 }
                 ReleaseSRWLockExclusive(&g_eyeViewsLock);
+                if (recenteredThisFrame) {
+                    StereoTest_RecentreLean();
+                    CameraRigHook_RecenterRoomscale();
+                    StereoTest_RecenterTheatre();
+                    Log_Printf("XRBridge: recentering - forward is now wherever the headset faces (yaw only)");
+                }
                 g_currentPoseId.store(poseId, std::memory_order_release);
+                SignalXrFrameTick(true);
             }
 
             // Read whichever slot the producer most recently published as
@@ -2191,30 +2988,47 @@ void XrSubmitOneFrame()
                 }
 
                 if (acquired[0] && acquired[1]) {
+                    static uint32_t s_lastCopiedIdx[2] = { 0, 0 };
+                    static bool s_haveLastCopied = false;
+                    static XrSwapchain s_lastSwapchainHandle = XR_NULL_HANDLE;
+                    if (g_xrSwapchain[0] != s_lastSwapchainHandle) {
+                        s_lastSwapchainHandle = g_xrSwapchain[0];
+                        s_haveLastCopied = false;
+                    }
+
                     int addonSlot = -1;
+                    uint64_t addonPose = 0;
                     bool copied = false;
                     ScopedTimer t("DirectSubmitCopy", logThisIteration);
                     StallWatch sw("copying the game frame into the headset images");
                     // A bounded wait, not a skip: on this thread a skip costs
                     // a whole displayed frame (that is what made the first
                     // direct-submit attempt slower than the staged path), so
-                    // spending up to 3 ms waiting for the GPU is the cheaper
+                    // spending up to 5 ms waiting for the GPU is the cheaper
                     // trade by a wide margin.
                     if (D3D12AddonBridge_CopyToEyeSlots(g_d3d11Context,
                             g_xrSwapchainImages[kEyeLeft][imageIndex[kEyeLeft]].texture,
                             g_xrSwapchainImages[kEyeRight][imageIndex[kEyeRight]].texture,
-                            g_eyeWidth, g_eyeHeight, &addonSlot, kDirectSubmitWaitMs, &copied)
+                            g_eyeWidth, g_eyeHeight, &addonSlot, kDirectSubmitWaitMs, &copied, &addonPose)
                         && addonSlot >= 0 && copied) {
+                        s_lastCopiedIdx[0] = imageIndex[0];
+                        s_lastCopiedIdx[1] = imageIndex[1];
+                        s_haveLastCopied = true;
                         // Pose the game rendered THIS addon frame with.
-                        const XRBridgePoseId tagged =
+                        const XRBridgePoseId tagged = (addonPose != 0) ? addonPose :
                             g_addonSlotPoseId[addonSlot].load(std::memory_order_acquire);
+                        bool tagValid = false;
                         if (tagged != 0) {
                             const RenderedPose& entry = g_poseRing[tagged % kPoseRingSize];
                             if (entry.id.load(std::memory_order_acquire) == tagged) {
+                                tagValid = true;
                                 for (int eye = 0; eye < 2; ++eye) {
                                     submitPose[eye] = entry.pose[eye];
                                     submitFov[eye] = entry.fov[eye];
+                                    s_lastGoodSubmitPose[eye] = submitPose[eye];
+                                    s_lastGoodSubmitFov[eye] = submitFov[eye];
                                 }
+                                s_haveLastGoodSubmitPose = true;
                                 const double nowMsSubmit = NowMillis();
                                 const double ageMs = nowMsSubmit - entry.publishedMs;
                                 NoteAgeSplit(entry, nowMsSubmit);
@@ -2230,20 +3044,37 @@ void XrSubmitOneFrame()
                                 // can still describe it honestly.
                                 for (int eye = 0; eye < 2; ++eye)
                                     g_imagePoseId[eye][imageIndex[eye] % kMaxSwapchainImages] = tagged;
-                            } else {
-                                ++g_poseMisses;
                             }
-                        } else {
+                        }
+                        if (!tagValid) {
                             ++g_poseMisses;
+                            if (s_haveLastGoodSubmitPose) {
+                                for (int eye = 0; eye < 2; ++eye) {
+                                    submitPose[eye] = s_lastGoodSubmitPose[eye];
+                                    submitFov[eye] = s_lastGoodSubmitFov[eye];
+                                }
+                            }
                         }
                     } else {
-                        // Nothing was written into the images we acquired, so
-                        // they still hold whatever frame was last put there -
-                        // and swapchain images cycle, so that is not the most
-                        // recent one. Submitting a fresh pose for old pixels
-                        // is what made this path hitch while turning. Use the
-                        // pose those pixels really were rendered with, and the
-                        // compositor reprojects them correctly instead.
+                        // Nothing was written by the addon bridge this tick. Copy
+                        // the most recent complete swapchain image into the newly
+                        // acquired slot so the compositor never shows an unwritten
+                        // or cleared swapchain texture, and keep the matching pose.
+                        if (s_haveLastCopied && g_d3d11Context) {
+                            for (int eye = 0; eye < 2; ++eye) {
+                                if (imageIndex[eye] != s_lastCopiedIdx[eye]
+                                    && s_lastCopiedIdx[eye] < g_xrSwapchainImages[eye].size()
+                                    && imageIndex[eye] < g_xrSwapchainImages[eye].size()) {
+                                    g_d3d11Context->CopyResource(
+                                        g_xrSwapchainImages[eye][imageIndex[eye]].texture,
+                                        g_xrSwapchainImages[eye][s_lastCopiedIdx[eye]].texture);
+                                    g_imagePoseId[eye][imageIndex[eye] % kMaxSwapchainImages] =
+                                        g_imagePoseId[eye][s_lastCopiedIdx[eye] % kMaxSwapchainImages];
+                                }
+                            }
+                            g_d3d11Context->Flush();
+                        }
+                        bool heldValid = false;
                         for (int eye = 0; eye < 2; ++eye) {
                             const XRBridgePoseId held = g_imagePoseId[eye][imageIndex[eye] % kMaxSwapchainImages];
                             if (held == 0)
@@ -2252,6 +3083,13 @@ void XrSubmitOneFrame()
                             if (e.id.load(std::memory_order_acquire) == held) {
                                 submitPose[eye] = e.pose[eye];
                                 submitFov[eye] = e.fov[eye];
+                                heldValid = true;
+                            }
+                        }
+                        if (!heldValid && s_haveLastGoodSubmitPose) {
+                            for (int eye = 0; eye < 2; ++eye) {
+                                submitPose[eye] = s_lastGoodSubmitPose[eye];
+                                submitFov[eye] = s_lastGoodSubmitFov[eye];
                             }
                         }
                         ++g_poseMisses;
@@ -2358,6 +3196,9 @@ void XrSubmitOneFrame()
         projLayer.viewCount = viewCount;
         projLayer.views = projViews;
         const XrCompositionLayerBaseHeader* layers[1] = { reinterpret_cast<const XrCompositionLayerBaseHeader*>(&projLayer) };
+
+        if (!syncedInputThisFrame)
+            XrInput_Sync(g_xrSession, g_xrLocalSpace, frameState.predictedDisplayTime);
 
         XrFrameEndInfo endInfo{ XR_TYPE_FRAME_END_INFO };
         endInfo.displayTime = frameState.predictedDisplayTime;
@@ -2513,6 +3354,13 @@ DWORD WINAPI XrSubmitThreadProc(LPVOID)
             Sleep(5);
             continue;
         }
+        // Never touch g_xrInstance / xrPollEvent while no session exists (prevents
+        // a fatal race inside SteamVR's vrclient.dll when recreating a session
+        // after switching back from Flat Vanilla).
+        if (!g_xrSessionReady.load(std::memory_order_acquire)) {
+            Sleep(5);
+            continue;
+        }
         XrSubmitOneFrame();
         if (!g_xrSessionRunning)
             Sleep(5);
@@ -2603,6 +3451,10 @@ void DestroySession()
             g_d3d11RightTex[slot] = nullptr;
         }
     }
+    if (g_xrBodyTracker != XR_NULL_HANDLE && g_xrDestroyBodyTrackerFB) {
+        g_xrDestroyBodyTrackerFB(g_xrBodyTracker);
+        g_xrBodyTracker = XR_NULL_HANDLE;
+    }
     if (g_xrLocalSpace != XR_NULL_HANDLE) {
         xrDestroySpace(g_xrLocalSpace);
         g_xrLocalSpace = XR_NULL_HANDLE;
@@ -2614,6 +3466,13 @@ void DestroySession()
         g_xrSession = XR_NULL_HANDLE;
     }
     g_xrSessionRunning = false;
+    g_xrShouldRender.store(false, std::memory_order_release);
+    ResetDashboardCompensation();
+    g_pendingSystemRecenter = false;
+    g_pendingSystemRecenterTime = 0;
+    g_pendingSystemRecenterMs = 0;
+    g_pendingSystemRecenterDelayFrames = 0;
+    SignalXrFrameTick(false);
     D3D12AddonBridge_Shutdown();
     g_usingD3D12AddonPath = false;
     g_bridgeReady = false;
@@ -2888,7 +3747,18 @@ void VRBridge_OnEndScene(IDirect3DDevice9* pGameDevice)
             w = desc.Width;
             h = desc.Height;
         }
+        // Park the submit thread before creating a new OpenXR session so it cannot
+        // call xrPollEvent concurrently with xrCreateSession (which crashes
+        // SteamVR's 32-bit vrclient.dll when returning from Flat Vanilla).
+        if (g_xrThread) {
+            g_submitPauseRequest.store(true, std::memory_order_release);
+            const ULONGLONG parkStart = GetTickCount64();
+            while (!g_submitPaused.load(std::memory_order_acquire) && (GetTickCount64() - parkStart < 1000))
+                Sleep(1);
+        }
         if (!CreateXrSessionAndSwapchains(w / 2, h, D3DFMT_A8R8G8B8)) {
+            if (g_xrThread)
+                g_submitPauseRequest.store(false, std::memory_order_release);
             Log_Printf("XRBridge: session/swapchain setup failed, turning XR mode back off");
             g_xrModeEnabled = false;
             g_xrOutputOn.store(false, std::memory_order_release);
@@ -2897,6 +3767,8 @@ void VRBridge_OnEndScene(IDirect3DDevice9* pGameDevice)
             return;
         }
         g_xrSessionReady = true;
+        if (g_xrThread)
+            g_submitPauseRequest.store(false, std::memory_order_release);
         EnsureXrThreadStarted();
     } else if (g_usingD3D12AddonPath) {
         // The eyes are always half of the frame RE5 is rendering now; if that
@@ -2907,6 +3779,12 @@ void VRBridge_OnEndScene(IDirect3DDevice9* pGameDevice)
             backbuffer->GetDesc(&desc);
             backbuffer->Release();
             const UINT eyeW = desc.Width / 2, eyeH = desc.Height;
+            if (RenderSize_IsHoldingVrSize()) {
+                RenderSizeStatus rs;
+                RenderSize_GetStatus(rs);
+                if (rs.vrWidth && rs.vrHeight && (desc.Width != rs.vrWidth || desc.Height != rs.vrHeight))
+                    return;
+            }
             static ULONGLONG s_lastRebuildFailMs = 0;
             if ((eyeW != g_eyeWidth || eyeH != g_eyeHeight) && eyeW && eyeH &&
                 GetTickCount64() - s_lastRebuildFailMs > 5000) {
@@ -2992,6 +3870,19 @@ XRBridgePoseId VRBridge_GetCurrentPoseId()
     return g_currentPoseId.load(std::memory_order_acquire);
 }
 
+void VRBridge_PreTagPresentedSlot(XRBridgePoseId poseId)
+{
+    if (poseId == 0)
+        return;
+    if (g_directAddonSubmit.load(std::memory_order_relaxed)) {
+        const int front = D3D12AddonBridge_GetFrontSlot();
+        if (front >= 0 && front < 2) {
+            const int nextSlot = 1 - front;
+            g_addonSlotPoseId[nextSlot].store(poseId, std::memory_order_release);
+        }
+    }
+}
+
 void VRBridge_NoteFramePresented(XRBridgePoseId poseId)
 {
     g_framesPresented.fetch_add(1, std::memory_order_relaxed);
@@ -3024,6 +3915,18 @@ bool VRBridge_GetTrackingFrame(float outRows[9])
     return have;
 }
 
+bool VRBridge_GetUpperBodyPose(XRBridgeUpperBodyPose& out)
+{
+    if (!g_xrOutputOn.load(std::memory_order_acquire))
+        return false;
+    AcquireSRWLockShared(&g_eyeViewsLock);
+    const bool have = g_upperBodyPose.active;
+    if (have)
+        out = g_upperBodyPose;
+    ReleaseSRWLockShared(&g_eyeViewsLock);
+    return have;
+}
+
 bool VRBridge_GetEyeViews(XRBridgeEyeView& outLeft, XRBridgeEyeView& outRight, XRBridgePoseId* outPoseId)
 {
     // VR off: no head pose, so the camera, culling and stereo all go back to
@@ -3035,6 +3938,27 @@ bool VRBridge_GetEyeViews(XRBridgeEyeView& outLeft, XRBridgeEyeView& outRight, X
     if (have) {
         outLeft = g_eyeViews[kEyeLeft];
         outRight = g_eyeViews[kEyeRight];
+        if (outPoseId)
+            *outPoseId = g_eyeViewsPoseId;
+    }
+    ReleaseSRWLockShared(&g_eyeViewsLock);
+    return have;
+}
+
+bool VRBridge_GetEyeViewsAndHands(XRBridgeEyeView& left, XRBridgeEyeView& right,
+    XRBridgeHandSnapshot hands[2], XRBridgePoseId* outPoseId)
+{
+    if (!g_xrOutputOn.load(std::memory_order_acquire))
+        return false;
+    AcquireSRWLockShared(&g_eyeViewsLock);
+    const bool have = g_haveEyeViews;
+    if (have) {
+        left = g_eyeViews[kEyeLeft];
+        right = g_eyeViews[kEyeRight];
+        if (hands) {
+            hands[0] = g_eyeViewHands[0];
+            hands[1] = g_eyeViewHands[1];
+        }
         if (outPoseId)
             *outPoseId = g_eyeViewsPoseId;
     }
@@ -3084,6 +4008,8 @@ void VRBridge_Shutdown(const char* why)
         return;
     g_shuttingDown.store(true, std::memory_order_release);
     g_xrOutputOn.store(false, std::memory_order_release);
+    g_xrShouldRender.store(false, std::memory_order_release);
+    SignalXrFrameTick(false);
     if (!g_xrInitialized && !g_d3d11Device)
         return; // VR never started this run: nothing to shut down
     Log_Printf("XRBridge: shutting down (%s)", why ? why : "?");
@@ -3149,4 +4075,59 @@ void VRBridge_GetStatus(VRBridgeStatus& out)
     out.requestedRefreshHz = g_requestedRefreshHz.load(std::memory_order_relaxed);
     out.runtimeHalvingUs = g_xrSessionRunning && g_runtimeHalvingUs.load(std::memory_order_relaxed);
     out.imageAgeMs = g_statusImageAgeMs.load(std::memory_order_relaxed);
+}
+
+bool VRBridge_IsSessionRunning()
+{
+    return g_xrSessionRunning && g_xrOutputOn.load(std::memory_order_acquire)
+        && !g_shuttingDown.load(std::memory_order_acquire);
+}
+
+float VRBridge_GetNominalDisplayPeriodMs()
+{
+    float p = g_nominalPeriodMs.load(std::memory_order_relaxed);
+    if (p >= 5.0f && p <= 25.0f)
+        return p;
+    p = g_statusPredictedPeriodMs.load(std::memory_order_relaxed);
+    if (p >= 5.0f && p <= 25.0f)
+        return p;
+    return 0.0f;
+}
+
+void VRBridge_WaitForNextFrameTick()
+{
+    static uint64_t s_lastSeenSeq = 0;
+    if (!VRBridge_IsSessionRunning() || !g_xrShouldRender.load(std::memory_order_acquire)) {
+        s_lastSeenSeq = g_xrFrameSeq.load(std::memory_order_acquire);
+        return;
+    }
+    const float periodMs = VRBridge_GetNominalDisplayPeriodMs();
+    const DWORD timeoutMs = (periodMs >= 5.0f && periodMs <= 25.0f)
+        ? static_cast<DWORD>(periodMs * 1.5f + 2.0f)
+        : 25u;
+    AcquireSRWLockExclusive(&g_xrTickLock);
+    uint64_t cur = g_xrFrameSeq.load(std::memory_order_acquire);
+    if (cur == s_lastSeenSeq) {
+        const ULONGLONG deadline = GetTickCount64() + timeoutMs;
+        while (cur == s_lastSeenSeq && VRBridge_IsSessionRunning()
+            && g_xrShouldRender.load(std::memory_order_acquire)) {
+            const ULONGLONG now = GetTickCount64();
+            if (now >= deadline)
+                break;
+            SleepConditionVariableSRW(&g_xrTickCv, &g_xrTickLock,
+                static_cast<DWORD>(deadline - now), 0);
+            cur = g_xrFrameSeq.load(std::memory_order_acquire);
+        }
+    }
+    s_lastSeenSeq = cur;
+    ReleaseSRWLockExclusive(&g_xrTickLock);
+}
+
+void VRBridge_ApplyDashboardStageComp(float posMeters[3], float rotMat3[9])
+{
+    DashCompState snap{};
+    AcquireSRWLockShared(&g_dashCompLock);
+    snap = g_dashCompPublished;
+    ReleaseSRWLockShared(&g_dashCompLock);
+    ApplyDashCompTransform(snap, posMeters, rotMat3);
 }

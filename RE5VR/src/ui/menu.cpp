@@ -2,6 +2,7 @@
 #include "input_block.h"
 #include "../vr/xr_input.h"
 #include "../hooks/camera_rig_hook.h"
+#include "../hooks/partner_collision_patch.h"
 #include "../hooks/filter_patch.h"
 #include "../hooks/laser_patch.h"
 #include "../hooks/tremor_patch.h"
@@ -155,9 +156,11 @@ struct MenuPrefs {
     // (2026-09-13) that moving it reads as the two eyes' copies spreading
     // apart, not as the menu moving away - size is what sets felt distance.
     float vrMenuDistance = 1.5f;
+    bool vrMenuFollowsHead = false;
     bool padChord = true;        // a quick click of both sticks opens the menu
     bool startupHint = true;
-    bool autoStartVr = false;
+    bool autoStartVr = true;
+    int playMode = 0;            // 0 = VR First-Person, 1 = VR Third-Person, 2 = Flat Vanilla
     bool desktopRightEye = true; // VR: which eye the game window shows (never both side by side)
     bool checkForUpdates = true; // ask Nexus for the latest version at startup
 };
@@ -170,6 +173,9 @@ struct AllSettings {
     RenderSizeSettings res;
     XrInputSettings xrInput;
     bool filterRemoved = true;
+    bool hazeRemoved = true;
+    float vrExposureEv = 0.0f;
+    float vrContrast = 1.0f;
     bool laserSight = true; // force RE5's laser sight on, even without a pad
     // On by default: the shake exists to make a gamepad crosshair drift, and
     // in a headset it only fights your hand and the arm IK. See
@@ -180,44 +186,169 @@ struct AllSettings {
 
 AllSettings g_defaults;
 MenuPrefs g_prefs;
+AllSettings g_savedVrProfile;
+bool g_haveSavedVrProfile = false;
+bool g_savedPartnerNoBump = true;
+bool g_wasFlatVanilla = false;
 
 AllSettings CaptureSettings()
 {
+    if (g_prefs.playMode == 2 && g_haveSavedVrProfile) {
+        AllSettings s = g_savedVrProfile;
+        s.menu = g_prefs;
+        return s;
+    }
     AllSettings s;
     s.cam = CameraRigHook_GetSettings();
     s.stereo = StereoTest_GetSettings();
     s.vr = VRBridge_GetSettings();
     s.res = RenderSize_GetSettings();
-    s.xrInput = XrInput_GetSettings();
+    s.xrInput = (g_prefs.playMode == 1 && g_haveSavedVrProfile)
+        ? g_savedVrProfile.xrInput
+        : XrInput_GetSettings();
+    s.xrInput.disableGameMouse = InputBlock_GetDisableGameMouse();
     s.ikSync = IkSync_GetSettings();
     s.filterRemoved = FilterPatch_IsFilterRemoved();
+    s.hazeRemoved = FilterPatch_IsHazeRemoved();
+    D3D12AddonBridge_GetColorAdjust(&s.vrExposureEv, &s.vrContrast);
     s.laserSight = LaserPatch_IsForcedOn();
     s.steadyHands = TremorPatch_IsOn();
     s.menu = g_prefs;
+    g_savedVrProfile = s;
+    g_haveSavedVrProfile = true;
     return s;
+}
+
+XrInputSettings MakeNoMotionXrSettings(const XrInputSettings& src, bool gamepadMode, bool xrEnabled)
+{
+    XrInputSettings xr = src;
+    xr.enabled = xrEnabled;
+    xr.gamepadMode = gamepadMode;
+    xr.armIk = false;
+    xr.pointToAim = false;
+    xr.absoluteYaw = false;
+    xr.bodyFollowsHead = false;
+    xr.headTurn = false;
+    xr.spineLean = false;
+    xr.untwistTorso = false;
+    xr.roomStep = false;
+    xr.holsters = false;
+    xr.twoHanded = false;
+    xr.gunLock = false;
+    xr.gunScale = 1.0f;
+    xr.meleeSwing = false;
+    xr.gunMelee = false;
+    xr.handPushObjects = false;
+    xr.gunBashEnemies = false;
+    xr.wristInventory = false;
+    xr.manualReload = false;
+    xr.stickPitch = true;
+    return xr;
 }
 
 void ApplySettings(const AllSettings& in)
 {
-    CameraRigHook_ApplySettings(in.cam);
-    StereoSettings st = in.stereo;
+    AllSettings norm = in;
+    if (norm.menu.playMode < 0 || norm.menu.playMode > 2)
+        norm.menu.playMode = 0;
+
+    if (norm.menu.playMode == 2) {
+        if (!g_wasFlatVanilla)
+            g_savedPartnerNoBump = PartnerCollision_GetDisabled();
+        g_wasFlatVanilla = true;
+        g_savedVrProfile = norm;
+        g_haveSavedVrProfile = true;
+
+        CameraRigSettings cam = norm.cam;
+        cam.firstPerson = false;
+        cam.holdViewInMelee = false;
+        cam.partnerNoCamera = false;
+        cam.scopeThirdPerson = false;
+        cam.headLock = false;
+        cam.thirdPersonActions = false;
+        cam.vrThirdPersonHeadAim = false;
+        CameraRigHook_ApplySettings(cam);
+
+        VRBridgeStatus vr;
+        VRBridge_GetStatus(vr);
+        const bool keepVrSessionForFrame = vr.modeEnabled;
+
+        StereoSettings st = norm.stereo;
+        st.stereoEnabled = StereoTest_IsEnabled();
+        StereoTest_ApplySettings(st);
+        StereoTest_SetForceTheatre(keepVrSessionForFrame);
+        VRBridge_ApplySettings(norm.vr);
+        RenderSize_ApplySettings(norm.res);
+        // Keep Steam Frame controllers working as a pure Xbox 360 gamepad (and L3+R3
+        // menu chord) whenever an OpenXR session is active in Flat Vanilla.
+        XrInput_SetSettings(MakeNoMotionXrSettings(norm.xrInput, /*gamepadMode=*/keepVrSessionForFrame,
+            /*xrEnabled=*/keepVrSessionForFrame && norm.xrInput.enabled));
+        InputBlock_SetDisableGameMouse(false);
+        ArmIk_SetReachAllowance(norm.xrInput.armIkReachAllowanceM);
+        IkSync_SetSettings(norm.ikSync);
+        IkSync_Update();
+        if (FilterPatch_IsAvailable())
+            FilterPatch_SetFilterRemoved(norm.filterRemoved);
+        if (FilterPatch_IsHazeAvailable())
+            FilterPatch_SetHazeRemoved(norm.hazeRemoved);
+        D3D12AddonBridge_SetColorAdjust(0.0f, 1.0f);
+        Sound_SetVolume(0.0f);
+        LaserPatch_SetForcedOn(false);
+        if (TremorPatch_IsAvailable())
+            TremorPatch_SetOn(false);
+        PartnerCollision_SetDisabled(false);
+
+        g_prefs = norm.menu;
+        return;
+    }
+
+    if (g_wasFlatVanilla) {
+        PartnerCollision_SetDisabled(g_savedPartnerNoBump);
+        g_wasFlatVanilla = false;
+        StereoTest_SetForceTheatre(false);
+        if (VRBridge_IsAvailable()) {
+            VRBridgeStatus vr;
+            VRBridge_GetStatus(vr);
+            if (!vr.modeEnabled)
+                VRBridge_RequestXrMode(true);
+        }
+    }
+
+    CameraRigSettings cam = norm.cam;
+    cam.firstPerson = (norm.menu.playMode == 0);
+    cam.vrThirdPersonHeadAim = (norm.menu.playMode == 1);
+    CameraRigHook_ApplySettings(cam);
+
+    StereoSettings st = norm.stereo;
     // Stereo on/off belongs to VR mode, which flips it from its own thread.
     // Never let a menu copy taken a moment earlier switch it back.
     st.stereoEnabled = StereoTest_IsEnabled();
     StereoTest_ApplySettings(st);
-    VRBridge_ApplySettings(in.vr);
-    RenderSize_ApplySettings(in.res);
-    XrInput_SetSettings(in.xrInput);
-    ArmIk_SetReachAllowance(in.xrInput.armIkReachAllowanceM);
-    IkSync_SetSettings(in.ikSync);
+    VRBridge_ApplySettings(norm.vr);
+    RenderSize_ApplySettings(norm.res);
+    XrInputSettings xrToApply = (norm.menu.playMode == 1)
+        ? MakeNoMotionXrSettings(norm.xrInput, /*gamepadMode=*/true, /*xrEnabled=*/norm.xrInput.enabled)
+        : norm.xrInput;
+    if (norm.menu.playMode != 1)
+        xrToApply.gamepadMode = false;
+    XrInput_SetSettings(xrToApply);
+    InputBlock_SetDisableGameMouse(norm.xrInput.disableGameMouse);
+    ArmIk_SetReachAllowance(norm.xrInput.armIkReachAllowanceM);
+    IkSync_SetSettings(norm.ikSync);
     IkSync_Update();
     if (FilterPatch_IsAvailable())
-        FilterPatch_SetFilterRemoved(in.filterRemoved);
-        Sound_SetVolume(in.xrInput.reloadSounds ? in.xrInput.reloadSoundVolume : 0.0f);
-        LaserPatch_SetForcedOn(in.laserSight);
+        FilterPatch_SetFilterRemoved(norm.filterRemoved);
+    if (FilterPatch_IsHazeAvailable())
+        FilterPatch_SetHazeRemoved(norm.hazeRemoved);
+    D3D12AddonBridge_SetColorAdjust(norm.vrExposureEv, norm.vrContrast);
+    Sound_SetVolume(norm.xrInput.reloadSounds ? norm.xrInput.reloadSoundVolume : 0.0f);
+    LaserPatch_SetForcedOn(norm.laserSight);
     if (TremorPatch_IsAvailable())
-        TremorPatch_SetOn(in.steadyHands);
-    g_prefs = in.menu;
+        TremorPatch_SetOn(norm.steadyHands);
+    g_prefs = norm.menu;
+    g_savedVrProfile = norm;
+    g_savedVrProfile.cam = cam;
+    g_haveSavedVrProfile = true;
 }
 
 // Pointing the gun with the controller is one checkbox on the VR tab now, and
@@ -280,24 +411,40 @@ void ApplySettings(const AllSettings& in)
     X("Camera", "RefuseMeleeCamera", cam.holdViewInMelee)            \
     X("Camera", "PartnerLocateNoCamera", cam.partnerNoCamera)        \
     X("Camera", "ScopeThirdPerson", cam.scopeThirdPerson)            \
+    X("Camera", "ThirdPersonActions", cam.thirdPersonActions)        \
+    X("Camera", "ThirdPersonActionSequences", cam.tpActionSequences) \
+    X("Camera", "ThirdPersonLadders", cam.tpLadders)                 \
+    X("Camera", "ThirdPersonPickups", cam.tpPickups)                 \
+    X("Camera", "ThirdPersonJumping", cam.tpJumping)                 \
+    X("Camera", "ThirdPersonDoorsAndChests", cam.tpDoorsAndChests)   \
+    X("Camera", "ThirdPersonKnockdown", cam.tpKnockdown)             \
     X("Camera", "FlatFov", cam.flatFovDeg)                           \
     X("Camera", "FlatEyeHeight", cam.flatEyeUp)                      \
     X("Camera", "FlatEyeForward", cam.flatEyeAhead)                  \
+    X("Camera", "HeadLock", cam.headLock)                            \
+    X("Camera", "HeadLockReach", cam.headLockReach)                  \
+    X("Camera", "HeadLockDirection", cam.headLockDirection)          \
+    X("Camera", "ViewTurnLimit", cam.viewTurnLimitDeg)               \
     X("Graphics", "RemoveColourFilter", filterRemoved)               \
+    X("Graphics", "RemoveHeatHaze", hazeRemoved)                     \
+    X("Graphics", "VrExposureEv", vrExposureEv)                      \
+    X("Graphics", "VrContrast", vrContrast)                          \
     X("Graphics", "ForceLaserSight", laserSight)                     \
     X("Graphics", "SteadyHands", steadyHands)                        \
     X("VR", "StartInVR", menu.autoStartVr)                           \
+    X("VR", "PlayMode", menu.playMode)                               \
     X("VR", "DesktopRightEye", menu.desktopRightEye)                 \
+    X("VR", "MenuFollowsHead", menu.vrMenuFollowsHead)               \
     X("VR", "FullResolutionPerEye", res.fullResPerEye)               \
     X("VR", "HeadTurnsCamera", cam.headFollow)                       \
     X("VR", "Stabilise", cam.vrStabilise)                            \
     X("VR", "MatchCullingToHeadset", cam.vrMatchCullFov)             \
+    X("VR", "CullingMarginPct", cam.vrCullMarginPct)                 \
     X("VR", "EyeHeight", cam.vrEyeUp)                                \
     X("VR", "EyeForward", cam.vrEyeAhead)                            \
     X("VR", "EyeSeparation", stereo.halfSeparation)                  \
     X("VR", "FovWiden", stereo.fovWiden)                             \
     X("VR", "MonoPostProcess", stereo.monoSmallTargets)              \
-\
     X("VR", "HudScale", stereo.hudScale)                             \
     X("VR", "Theatre", stereo.theatre)                               \
     X("VR", "TheatreFollowsHead", stereo.theatreFollowsHead)         \
@@ -305,11 +452,9 @@ void ApplySettings(const AllSettings& in)
     X("VR", "TheatreScale", stereo.theatreScale)                     \
     X("VR", "LeanAndPeek", stereo.headPositionTracking)              \
     X("VR", "LeanScale", stereo.leanScale)                           \
+    X("VR", "VerticalStepSmooth", stereo.verticalStepSmooth)         \
     X("VR", "NearClip", stereo.nearPlaneUnits)                       \
-    X("Camera", "HeadLock", cam.headLock)                            \
-    X("Camera", "HeadLockReach", cam.headLockReach)                  \
-    X("Camera", "HeadLockDirection", cam.headLockDirection)          \
-    X("Camera", "ViewTurnLimit", cam.viewTurnLimitDeg)               \
+    X("VR", "DisableGameMouse", xrInput.disableGameMouse)            \
     X("VR", "MotionControllers", xrInput.enabled)                    \
     X("VR", "MotionDpadMethod", xrInput.dpadMethod)                  \
     X("VR", "MotionDeadzone", xrInput.deadzone)                      \
@@ -320,13 +465,26 @@ void ApplySettings(const AllSettings& in)
     X("VR", "HowSolid", xrInput.armIkTouchRadius)                    \
     X("VR", "SwingToKnife", xrInput.meleeSwing)                      \
     X("VR", "SwingStrength", xrInput.meleeSwingSpeed)                \
+    X("VR", "GunMelee", xrInput.gunMelee)                            \
+    X("VR", "HandPushObjects", xrInput.handPushObjects)              \
+    X("VR", "GunBashEnemies", xrInput.gunBashEnemies)                \
     X("VR", "ReachAllowance", xrInput.armIkReachAllowanceM)          \
     X("VR", "CharacterLeftHanded", xrInput.characterLeftHanded)      \
     X("VR", "StickPitch", xrInput.stickPitch)                        \
     X("VR", "HeadTurn", xrInput.headTurn)                            \
+    X("VR", "BodyFollowsHead", xrInput.bodyFollowsHead)              \
     X("VR", "HeadTurnDead", xrInput.headTurnDeadDeg)                 \
     X("VR", "HeadTurnFull", xrInput.headTurnFullDeg)                 \
     X("VR", "SpineLean", xrInput.spineLean)                          \
+    X("VR", "UntwistTorso", xrInput.untwistTorso)                      \
+    X("VR", "ArmReachMult", xrInput.armReachMult)                    \
+    X("VR", "ShoulderForwardPull", xrInput.shoulderForwardPull)      \
+    X("VR", "HandOffsetX", xrInput.handOffsetXCm)                    \
+    X("VR", "HandOffsetY", xrInput.handOffsetYCm)                    \
+    X("VR", "HandOffsetZ", xrInput.handOffsetZCm)                    \
+    X("VR", "HandPitch", xrInput.handPitchDeg)                       \
+    X("VR", "HandYaw", xrInput.handYawDeg)                           \
+    X("VR", "HandRoll", xrInput.handRollDeg)                         \
     X("VR", "RoomStep", xrInput.roomStep)                            \
     X("VR", "RoomStepDead", xrInput.roomStepDeadM)                   \
     X("VR", "RoomStepFull", xrInput.roomStepFullM)                   \
@@ -356,10 +514,6 @@ void ApplySettings(const AllSettings& in)
     X("VR", "CutStepsHandsRight", xrInput.cutStepsUp[1][1])          \
     X("VR", "ReloadSounds", xrInput.reloadSounds)                    \
     X("VR", "ReloadSoundVolume", xrInput.reloadSoundVolume)          \
-    X("CoOp", "SendMyArms", ikSync.enabled)                            \
-    X("CoOp", "PartnerAddress", ikSync.partnerIp)                    \
-    X("CoOp", "Port", ikSync.port)                                   \
-    X("CoOp", "Loopback", ikSync.loopback)                           \
     RE5VR_SETTINGS_AIM(X)                                            \
     RE5VR_SETTINGS_AIM_DEV(X)                                        \
     X("VR", "HeadPredictionMs", vr.headPredictMs)                    \
@@ -369,13 +523,28 @@ void ApplySettings(const AllSettings& in)
     X("VR", "ViewSteady", cam.vrViewSteady)                          \
     X("VR", "EyeOnNeck", cam.vrEyeOnNeck)                            \
     X("VR", "EyeAboveNeck", cam.vrEyeAboveNeck)                      \
+    X("CoOp", "SendMyArms", ikSync.enabled)                          \
+    X("CoOp", "PartnerAddress", ikSync.partnerIp)                    \
+    X("CoOp", "Port", ikSync.port)                                   \
+    X("CoOp", "Loopback", ikSync.loopback)                           \
     X("Menu", "Scale", menu.uiScale)                                 \
-\
     X("Menu", "OpenWithBothSticks", menu.padChord)                   \
     X("Menu", "StartupHint", menu.startupHint)                       \
     X("Menu", "CheckForUpdates", menu.checkForUpdates)
 
 char g_iniPath[MAX_PATH] = "";
+FILETIME g_lastIniWriteTime = {};
+
+bool ReadIniWriteTime(FILETIME* outTime)
+{
+    if (!g_iniPath[0] || !outTime)
+        return false;
+    WIN32_FILE_ATTRIBUTE_DATA fad = {};
+    if (!GetFileAttributesExA(g_iniPath, GetFileExInfoStandard, &fad))
+        return false;
+    *outTime = fad.ftLastWriteTime;
+    return true;
+}
 
 void ReadValue(const char* section, const char* key, bool& v)
 {
@@ -444,6 +613,7 @@ void LoadSettings(AllSettings& s)
 #define X(section, key, member) ReadValue(section, key, s.member);
     RE5VR_SETTINGS(X)
 #undef X
+    ReadIniWriteTime(&g_lastIniWriteTime);
 }
 
 // The whole file is written fresh from RE5VR_SETTINGS, so a setting that is
@@ -462,6 +632,86 @@ void SaveSettings(const AllSettings& s)
     text += std::string(key) + "=" + FormatValue(s.member) + "\r\n";
     RE5VR_SETTINGS(X)
 #undef X
+
+    // Preserve any existing [Calibration] section from the current ini file,
+    // or append the permanent calibration defaults so calibration is never lost.
+    FILE* curIni = nullptr;
+    bool preservedCal = false;
+    if (fopen_s(&curIni, g_iniPath, "rb") == 0 && curIni) {
+        fseek(curIni, 0, SEEK_END);
+        long curSize = ftell(curIni);
+        fseek(curIni, 0, SEEK_SET);
+        if (curSize > 0) {
+            std::string curContent(curSize, '\0');
+            fread(&curContent[0], 1, curSize, curIni);
+            size_t calPos = curContent.find("[Calibration]");
+            if (calPos != std::string::npos) {
+                size_t nextSec = curContent.find("\r\n[", calPos + 13);
+                if (nextSec == std::string::npos)
+                    nextSec = curContent.find("\n[", calPos + 13);
+                std::string calSection;
+                if (nextSec != std::string::npos) {
+                    calSection = curContent.substr(calPos, nextSec - calPos);
+                } else {
+                    calSection = curContent.substr(calPos);
+                }
+                text += "\r\n" + calSection;
+                if (text.empty() || text.back() != '\n')
+                    text += "\r\n";
+                preservedCal = true;
+            }
+        }
+        fclose(curIni);
+    }
+    if (!preservedCal) {
+        text += "\r\n[Calibration]\r\n"
+                "Calibrated=1\r\n"
+                "Left_UnitsPerMetre=80.2122\r\n"
+                "Left_Shoulder_0=-0.2141\r\n"
+                "Left_Shoulder_1=-0.2719\r\n"
+                "Left_Shoulder_2=-0.1487\r\n"
+                "Left_Wrist_0=-0.957203\r\n"
+                "Left_CtrlRef_0=-0.213569\r\n"
+                "Left_Wrist_1=0.289414\r\n"
+                "Left_CtrlRef_1=0.289157\r\n"
+                "Left_Wrist_2=-0.001249\r\n"
+                "Left_CtrlRef_2=-0.933154\r\n"
+                "Left_Wrist_3=0.289157\r\n"
+                "Left_CtrlRef_3=0.103349\r\n"
+                "Left_Wrist_4=0.956519\r\n"
+                "Left_CtrlRef_4=0.956519\r\n"
+                "Left_Wrist_5=0.038191\r\n"
+                "Left_CtrlRef_5=0.272744\r\n"
+                "Left_Wrist_6=-0.012248\r\n"
+                "Left_CtrlRef_6=-0.971446\r\n"
+                "Left_Wrist_7=-0.036195\r\n"
+                "Left_CtrlRef_7=0.038191\r\n"
+                "Left_Wrist_8=0.999270\r\n"
+                "Left_CtrlRef_8=0.234167\r\n"
+                "Right_UnitsPerMetre=80.4341\r\n"
+                "Right_Shoulder_0=0.2141\r\n"
+                "Right_Shoulder_1=-0.2719\r\n"
+                "Right_Shoulder_2=-0.1487\r\n"
+                "Right_Wrist_0=-0.977836\r\n"
+                "Right_CtrlRef_0=-0.085071\r\n"
+                "Right_Wrist_1=-0.101939\r\n"
+                "Right_CtrlRef_1=-0.146618\r\n"
+                "Right_Wrist_2=-0.182881\r\n"
+                "Right_CtrlRef_2=-0.985528\r\n"
+                "Right_Wrist_3=-0.146618\r\n"
+                "Right_CtrlRef_3=0.240138\r\n"
+                "Right_Wrist_4=0.956940\r\n"
+                "Right_CtrlRef_4=0.956940\r\n"
+                "Right_Wrist_5=0.250537\r\n"
+                "Right_CtrlRef_5=-0.163094\r\n"
+                "Right_Wrist_6=-0.149467\r\n"
+                "Right_CtrlRef_6=-0.967004\r\n"
+                "Right_Wrist_7=-0.271798\r\n"
+                "Right_CtrlRef_7=0.250537\r\n"
+                "Right_Wrist_8=0.950676\r\n"
+                "Right_CtrlRef_8=0.046200\r\n";
+    }
+
     // The list keeps each section's keys together, so one pass is enough.
     // Write beside the file and swap it in, so a crash mid-write can't leave
     // half a settings file behind.
@@ -478,6 +728,7 @@ void SaveSettings(const AllSettings& s)
         DeleteFileA(tmp.c_str());
         return;
     }
+    ReadIniWriteTime(&g_lastIniWriteTime);
     Log_Printf("Menu: settings saved to %s", g_iniPath);
 }
 
@@ -507,6 +758,35 @@ float g_sentX = -1e9f, g_sentY = -1e9f;     // last position handed to ImGui
 float g_lastRealX = -1e9f, g_lastRealY = -1e9f;
 int g_selectTab = -1;                     // set by the bumpers, applied next frame
 int g_currentTab = 0;
+
+IDirect3DTexture9* g_menuTex = nullptr;
+IDirect3DSurface9* g_menuSurf = nullptr;
+UINT g_menuTexW = 0, g_menuTexH = 0;
+
+struct MenuQuadVertex {
+    float x, y, z, rhw;
+    float u, v;
+};
+
+bool g_menuAnchored = false;
+float g_menuAnchorPos[3] = {};
+float g_menuAnchorFwd[3] = {};
+float g_menuAnchorRight[3] = {};
+float g_menuHalfWm = 0.8f;
+float g_menuHalfHm = 0.6f;
+
+void ReleaseMenuSurface()
+{
+    if (g_menuSurf) {
+        g_menuSurf->Release();
+        g_menuSurf = nullptr;
+    }
+    if (g_menuTex) {
+        g_menuTex->Release();
+        g_menuTex = nullptr;
+    }
+    g_menuTexW = g_menuTexH = 0;
+}
 
 // Window messages arrive on the game's window thread; ImGui is fed on the
 // render thread. Copy them across rather than touch ImGui from two threads.
@@ -544,8 +824,17 @@ LRESULT CALLBACK MenuWndProc(HWND hwnd, UINT msg, WPARAM w, LPARAM l)
 {
     // The game is closing: VR has to be shut down while the process is still
     // whole, or d3d11.dll crashes on the way out.
-    if (msg == WM_CLOSE || msg == WM_DESTROY)
-        VRBridge_Shutdown(msg == WM_CLOSE ? "game window closing" : "game window destroyed");
+    if (msg == WM_CLOSE) {
+        VRBridge_Shutdown("game window closing");
+        Log_Printf("MenuWndProc: WM_CLOSE intercepted - exiting cleanly without confirmation popups");
+        ExitProcess(0);
+        return 0;
+    }
+    if (msg == WM_DESTROY) {
+        VRBridge_Shutdown("game window destroyed");
+        ExitProcess(0);
+        return 0;
+    }
     // One pointer, not two: over the game's own menus Windows shows its
     // cursor too, sitting on top of ours. Windows asks for the cursor shape
     // with WM_SETCURSOR on every mouse move, so answering "none" while the
@@ -557,6 +846,14 @@ LRESULT CALLBACK MenuWndProc(HWND hwnd, UINT msg, WPARAM w, LPARAM l)
     if (g_open && (IsKeyboardMsg(msg) || IsMouseMsg(msg))) {
         QueueMessage(msg, w, l);
         return 0; // the menu has them; the game does not
+    }
+    // Allow RE5 to run continuously in background without pausing or throttling when another window is focused:
+    if (CameraRigHook_IsVrActive()) {
+        if (msg == WM_ACTIVATE && LOWORD(w) == WA_INACTIVE) {
+            // Keep game ticking even when desktop loses focus, but NEVER steal focus or trap window
+            w = MAKEWPARAM(WA_ACTIVE, HIWORD(w));
+            return CallWindowProcA(g_gameWndProc, hwnd, msg, w, l);
+        }
     }
     return CallWindowProcA(g_gameWndProc, hwnd, msg, w, l);
 }
@@ -688,10 +985,10 @@ Layout ComputeLayout(UINT bbW, UINT bbH)
     // keep text and boxes square in the headset.
     const float pyt = eyes[0].pxPerTanY;
     L.sx = eyes[0].pxPerTanX / pyt;
-    // About 50 x 53 degrees of view - big enough to read, small enough that
-    // the edges stay out of the blurry part of the lens.
-    L.unitsH = (std::min)(1.0f * pyt, L.bbH * 0.95f);
-    L.unitsW = (std::min)(0.95f * pyt, eyes[0].halfWidth * 0.95f / L.sx);
+    // Make the VR panel roomy enough that VR tab labels and sliders don't clip,
+    // with a slightly tighter default text size.
+    L.unitsH = (std::min)(1.25f * pyt, L.bbH * 0.96f);
+    L.unitsW = (std::min)(1.40f * pyt, eyes[0].halfWidth * 0.96f / L.sx);
     const float pw = L.unitsW * L.sx;
     for (int e = 0; e < 2; ++e) {
         const StereoPanelEye& eye = eyes[e];
@@ -704,8 +1001,55 @@ Layout ComputeLayout(UINT bbW, UINT bbH)
         L.clipX0[e] = eye.halfX0;
         L.clipX1[e] = eye.halfX0 + eye.halfWidth;
     }
-    L.fontPx = 0.042f * pyt * g_prefs.uiScale;
+    L.fontPx = 0.030f * pyt * g_prefs.uiScale;
     return L;
+}
+
+void UpdateMenuWorldAnchor(const Layout& L)
+{
+    if (!L.stereo || !g_open || g_prefs.vrMenuFollowsHead) {
+        g_menuAnchored = false;
+        return;
+    }
+
+    XRBridgeEyeView views[2];
+    float pFrame[9] = {};
+    if (!VRBridge_GetEyeViews(views[0], views[1]) || !VRBridge_GetTrackingFrame(pFrame))
+        return;
+
+    StereoPanelEye eyes[2];
+    StereoTest_GetPanelPlacement(g_prefs.vrMenuDistance, static_cast<UINT>(L.bbW), static_cast<UINT>(L.bbH), eyes);
+    const float pyt = eyes[0].pxPerTanY > 1.0f ? eyes[0].pxPerTanY : 600.0f;
+    const float dist = std::clamp(g_prefs.vrMenuDistance, 0.7f, 4.0f);
+    g_menuHalfWm = dist * (0.5f * L.unitsW / pyt);
+    g_menuHalfHm = dist * (0.5f * L.unitsH / pyt);
+
+    if (!g_menuAnchored) {
+        float headRaw[3] = {};
+        float headRef[3] = {};
+        for (int k = 0; k < 3; ++k)
+            headRaw[k] = 0.5f * (views[0].positionMeters[k] + views[1].positionMeters[k]);
+        for (int axis = 0; axis < 3; ++axis)
+            for (int k = 0; k < 3; ++k)
+                headRef[axis] += headRaw[k] * pFrame[axis * 3 + k];
+
+        const float* R = views[0].rotationDelta;
+        const float fx = R[6], fz = R[8];
+        const float rx = R[0], rz = R[2];
+        const float flen = std::sqrt(fx * fx + fz * fz);
+        const float rlen = std::sqrt(rx * rx + rz * rz);
+        if (flen > 0.01f && rlen > 0.01f) {
+            g_menuAnchorFwd[0] = fx / flen;
+            g_menuAnchorFwd[1] = 0.0f;
+            g_menuAnchorFwd[2] = fz / flen;
+            g_menuAnchorRight[0] = rx / rlen;
+            g_menuAnchorRight[1] = 0.0f;
+            g_menuAnchorRight[2] = rz / rlen;
+            for (int i = 0; i < 3; ++i)
+                g_menuAnchorPos[i] = headRef[i] + g_menuAnchorFwd[i] * dist;
+            g_menuAnchored = true;
+        }
+    }
 }
 
 // ---- Input into ImGui ---------------------------------------------------
@@ -875,48 +1219,106 @@ void FeedMouseAndKeys(ImGuiIO& io, const Layout& L)
         g_cursorX += m.dx * speed;
         g_cursorY += m.dy * speed;
     }
-    if (m.fromDirectInput) {
-        for (int b = 0; b < 3; ++b)
-            io.AddMouseButtonEvent(b, m.buttons[b]);
-        if (m.wheel)
+    {
+        const bool fgMouse = GameIsForeground();
+        static bool s_prevMouseBtn[3] = {};
+        const int vks[3] = { VK_LBUTTON, VK_RBUTTON, VK_MBUTTON };
+        for (int b = 0; b < 3; ++b) {
+            const bool winDown = fgMouse && ((GetAsyncKeyState(vks[b]) & 0x8000) != 0);
+            const bool down = (m.fromDirectInput && m.buttons[b]) || winDown;
+            if (down != s_prevMouseBtn[b]) {
+                s_prevMouseBtn[b] = down;
+                io.AddMouseButtonEvent(b, down);
+            }
+        }
+        if (m.fromDirectInput && m.wheel)
             io.AddMouseWheelEvent(0.0f, m.wheel / 120.0f);
     }
-    // The laser (2026-09-23). Where your gun hand points, as two angles from
-    // where your head is looking, turned into a place on this menu. The menu
-    // is drawn at a fixed place in the picture and the picture is fixed to
-    // your head, so a direction from your head IS a place on it - and the
-    // runtime tells us the real lens angles, so no tuning is needed: point at
-    // a checkbox and the cursor is on the checkbox.
+    // The laser (2026-09-23). Where your gun hand points, turned into a place
+    // on this menu (3D ray-plane intersection when the menu is stationary in
+    // space, or head-relative angles when it follows your head).
     //
     // Written after the mouse, so pointing wins while you are pointing, and
     // the mouse takes over the moment it moves because that happens after
     // this on the next frame round.
     {
-        float aimX = 0.0f, aimY = 0.0f;
+        bool gotLaser = false;
         bool click = false, rightClick = false;
-        XRBridgeEyeView laserL, laserR;
-        if (XrInput_GetMenuPointer(&aimX, &aimY, &click, &rightClick) && VRBridge_GetEyeViews(laserL, laserR)) {
-            const float tanX = (std::max)(std::fabs(std::tan(laserL.angleLeft)), std::fabs(std::tan(laserL.angleRight)));
-            const float tanY = (std::max)(std::fabs(std::tan(laserL.angleDown)), std::fabs(std::tan(laserL.angleUp)));
-            if (tanX > 0.05f && tanY > 0.05f) {
-                const float ndcX = std::tan(aimX) / tanX;
-                const float ndcY = std::tan(aimY) / tanY;
-                const float eyeW = L.stereo ? L.bbW * 0.5f : L.bbW;
-                const float px = (0.5f + 0.5f * ndcX) * eyeW;
-                const float py = (0.5f - 0.5f * ndcY) * L.bbH;
-                g_cursorX = (px - L.ox[0]) / L.sx;
-                g_cursorY = py - L.oy[0];
-                float handX = 0.0f, handY = 0.0f;
-                if (XrInput_GetMenuHand(&handX, &handY)) {
-                    const float hpx = (0.5f + 0.5f * std::tan(handX) / tanX) * eyeW;
-                    const float hpy = (0.5f - 0.5f * std::tan(handY) / tanY) * L.bbH;
-                    g_laserFromX = (hpx - L.ox[0]) / L.sx;
-                    g_laserFromY = hpy - L.oy[0];
-                    g_haveLaserFrom = true;
-                } else {
-                    g_haveLaserFrom = false;
+        if (L.stereo && g_menuAnchored && !g_prefs.vrMenuFollowsHead) {
+            float rayOrig[3] = {}, rayDir[3] = {};
+            if (XrInput_GetMenuRayRef(rayOrig, rayDir, &click, &rightClick)) {
+                gotLaser = true;
+                const float denom = rayDir[0] * g_menuAnchorFwd[0] + rayDir[1] * g_menuAnchorFwd[1]
+                    + rayDir[2] * g_menuAnchorFwd[2];
+                if (denom > 0.05f && g_menuHalfWm > 0.01f && g_menuHalfHm > 0.01f) {
+                    const float diff[3] = {
+                        g_menuAnchorPos[0] - rayOrig[0],
+                        g_menuAnchorPos[1] - rayOrig[1],
+                        g_menuAnchorPos[2] - rayOrig[2]
+                    };
+                    const float t = (diff[0] * g_menuAnchorFwd[0] + diff[1] * g_menuAnchorFwd[1]
+                        + diff[2] * g_menuAnchorFwd[2]) / denom;
+                    if (t > 0.05f && t < 10.0f) {
+                        const float hit[3] = {
+                            rayOrig[0] + rayDir[0] * t,
+                            rayOrig[1] + rayDir[1] * t,
+                            rayOrig[2] + rayDir[2] * t
+                        };
+                        const float dHit[3] = {
+                            hit[0] - g_menuAnchorPos[0],
+                            hit[1] - g_menuAnchorPos[1],
+                            hit[2] - g_menuAnchorPos[2]
+                        };
+                        const float u = (dHit[0] * g_menuAnchorRight[0] + dHit[1] * g_menuAnchorRight[1]
+                            + dHit[2] * g_menuAnchorRight[2]) / g_menuHalfWm;
+                        const float v = dHit[1] / g_menuHalfHm;
+                        g_cursorX = (0.5f + 0.5f * u) * L.unitsW;
+                        g_cursorY = (0.5f - 0.5f * v) * L.unitsH;
+
+                        const float dHand[3] = {
+                            rayOrig[0] - g_menuAnchorPos[0],
+                            rayOrig[1] - g_menuAnchorPos[1],
+                            rayOrig[2] - g_menuAnchorPos[2]
+                        };
+                        const float hu = (dHand[0] * g_menuAnchorRight[0] + dHand[1] * g_menuAnchorRight[1]
+                            + dHand[2] * g_menuAnchorRight[2]) / g_menuHalfWm;
+                        const float hv = dHand[1] / g_menuHalfHm;
+                        g_laserFromX = (0.5f + 0.5f * hu) * L.unitsW;
+                        g_laserFromY = (0.5f - 0.5f * hv) * L.unitsH;
+                        g_haveLaserFrom = true;
+                    }
                 }
             }
+        } else {
+            float aimX = 0.0f, aimY = 0.0f;
+            XRBridgeEyeView laserL, laserR;
+            if (XrInput_GetMenuPointer(&aimX, &aimY, &click, &rightClick) && VRBridge_GetEyeViews(laserL, laserR)) {
+                gotLaser = true;
+                const float tanX = (std::max)(std::fabs(std::tan(laserL.angleLeft)), std::fabs(std::tan(laserL.angleRight)));
+                const float tanY = (std::max)(std::fabs(std::tan(laserL.angleDown)), std::fabs(std::tan(laserL.angleUp)));
+                if (tanX > 0.05f && tanY > 0.05f) {
+                    const float ndcX = std::tan(aimX) / tanX;
+                    const float ndcY = std::tan(aimY) / tanY;
+                    const float eyeW = L.stereo ? L.bbW * 0.5f : L.bbW;
+                    const float px = (0.5f + 0.5f * ndcX) * eyeW;
+                    const float py = (0.5f - 0.5f * ndcY) * L.bbH;
+                    g_cursorX = (px - L.ox[0]) / L.sx;
+                    g_cursorY = py - L.oy[0];
+                    float handX = 0.0f, handY = 0.0f;
+                    if (XrInput_GetMenuHand(&handX, &handY)) {
+                        const float hpx = (0.5f + 0.5f * std::tan(handX) / tanX) * eyeW;
+                        const float hpy = (0.5f - 0.5f * std::tan(handY) / tanY) * L.bbH;
+                        g_laserFromX = (hpx - L.ox[0]) / L.sx;
+                        g_laserFromY = hpy - L.oy[0];
+                        g_haveLaserFrom = true;
+                    } else {
+                        g_haveLaserFrom = false;
+                    }
+                }
+            }
+        }
+
+        if (gotLaser) {
             static bool s_wasClick = false, s_wasRight = false;
             if (click != s_wasClick) {
                 s_wasClick = click;
@@ -997,37 +1399,210 @@ void RenderToBackbuffer(IDirect3DDevice9* dev, const Layout& L)
 
     // The backend draws into a viewport at (0,0) the size of DisplaySize, so
     // make that the whole backbuffer and move the geometry instead.
-    dd->DisplayPos = ImVec2(0, 0);
-    dd->DisplaySize = ImVec2(L.bbW, L.bbH);
-    std::vector<ImVec4> clips;
-    for (int n = 0; n < dd->CmdListsCount; ++n)
-        for (const ImDrawCmd& cmd : dd->CmdLists[n]->CmdBuffer)
-            clips.push_back(cmd.ClipRect);
-
-    const int passes = L.stereo ? 2 : 1;
-    for (int e = 0; e < passes; ++e) {
-        size_t ci = 0;
-        for (int n = 0; n < dd->CmdListsCount; ++n) {
-            ImDrawList* list = dd->CmdLists[n];
-            for (ImDrawVert& v : list->VtxBuffer) {
-                if (e == 0) {
-                    v.pos.x = v.pos.x * L.sx + L.ox[0];
-                    v.pos.y = v.pos.y + L.oy[0];
-                } else {
-                    v.pos.x += L.ox[1] - L.ox[0];
-                    v.pos.y += L.oy[1] - L.oy[0];
-                }
-            }
-            for (ImDrawCmd& cmd : list->CmdBuffer) {
-                const ImVec4& c = clips[ci++];
-                const float x0 = L.stereo ? L.clipX0[e] : 0.0f, x1 = L.stereo ? L.clipX1[e] : L.bbW;
-                cmd.ClipRect.x = (std::max)(x0, c.x * L.sx + L.ox[e]);
-                cmd.ClipRect.z = (std::min)(x1, c.z * L.sx + L.ox[e]);
-                cmd.ClipRect.y = (std::max)(0.0f, c.y + L.oy[e]);
-                cmd.ClipRect.w = (std::min)(L.bbH, c.w + L.oy[e]);
+    bool drewWorldQuad = false;
+    if (L.stereo && g_open && g_menuAnchored && !g_prefs.vrMenuFollowsHead) {
+        const UINT texW = (std::max)(64u, static_cast<UINT>(std::ceil(L.unitsW)));
+        const UINT texH = (std::max)(64u, static_cast<UINT>(std::ceil(L.unitsH)));
+        if (!g_menuTex || g_menuTexW != texW || g_menuTexH != texH) {
+            ReleaseMenuSurface();
+            if (FAILED(dev->CreateTexture(texW, texH, 1, D3DUSAGE_RENDERTARGET, D3DFMT_A8R8G8B8,
+                    D3DPOOL_DEFAULT, &g_menuTex, nullptr))
+                || !g_menuTex || FAILED(g_menuTex->GetSurfaceLevel(0, &g_menuSurf))) {
+                ReleaseMenuSurface();
+            } else {
+                g_menuTexW = texW;
+                g_menuTexH = texH;
             }
         }
-        ImGui_ImplDX9_RenderDrawData(dd);
+        XRBridgeEyeView views[2];
+        float pFrame[9] = {};
+        if (g_menuTex && g_menuSurf && VRBridge_GetEyeViews(views[0], views[1])
+            && VRBridge_GetTrackingFrame(pFrame)) {
+            dev->SetRenderTarget(0, g_menuSurf);
+            D3DVIEWPORT9 texVp = { 0, 0, texW, texH, 0.0f, 1.0f };
+            dev->SetViewport(&texVp);
+            dev->ColorFill(g_menuSurf, nullptr, D3DCOLOR_ARGB(0, 0, 0, 0));
+            dd->DisplayPos = ImVec2(0, 0);
+            dd->DisplaySize = ImVec2(static_cast<float>(texW), static_cast<float>(texH));
+            ImGui_ImplDX9_RenderDrawData(dd);
+
+            dev->SetRenderTarget(0, bb);
+            IDirect3DStateBlock9* savedQuad = nullptr;
+            if (FAILED(dev->CreateStateBlock(D3DSBT_ALL, &savedQuad)))
+                savedQuad = nullptr;
+
+            D3DVIEWPORT9 wholeVp = { 0, 0, static_cast<DWORD>(L.bbW), static_cast<DWORD>(L.bbH), 0.0f, 1.0f };
+            dev->SetViewport(&wholeVp);
+            dev->SetVertexShader(nullptr);
+            dev->SetPixelShader(nullptr);
+            dev->SetFVF(D3DFVF_XYZRHW | D3DFVF_TEX1);
+            dev->SetTexture(0, g_menuTex);
+            dev->SetRenderState(D3DRS_LIGHTING, FALSE);
+            dev->SetRenderState(D3DRS_ZENABLE, FALSE);
+            dev->SetRenderState(D3DRS_ZWRITEENABLE, FALSE);
+            dev->SetRenderState(D3DRS_ALPHABLENDENABLE, TRUE);
+            dev->SetRenderState(D3DRS_BLENDOP, D3DBLENDOP_ADD);
+            dev->SetRenderState(D3DRS_SRCBLEND, D3DBLEND_ONE);
+            dev->SetRenderState(D3DRS_DESTBLEND, D3DBLEND_INVSRCALPHA);
+            dev->SetRenderState(D3DRS_SEPARATEALPHABLENDENABLE, FALSE);
+            dev->SetRenderState(D3DRS_ALPHATESTENABLE, FALSE);
+            dev->SetRenderState(D3DRS_STENCILENABLE, FALSE);
+            dev->SetRenderState(D3DRS_FOGENABLE, FALSE);
+            dev->SetRenderState(D3DRS_CULLMODE, D3DCULL_NONE);
+            dev->SetRenderState(D3DRS_SRGBWRITEENABLE, FALSE);
+            dev->SetRenderState(D3DRS_COLORWRITEENABLE,
+                D3DCOLORWRITEENABLE_RED | D3DCOLORWRITEENABLE_GREEN | D3DCOLORWRITEENABLE_BLUE
+                    | D3DCOLORWRITEENABLE_ALPHA);
+            dev->SetTextureStageState(0, D3DTSS_COLOROP, D3DTOP_SELECTARG1);
+            dev->SetTextureStageState(0, D3DTSS_COLORARG1, D3DTA_TEXTURE);
+            dev->SetTextureStageState(0, D3DTSS_ALPHAOP, D3DTOP_SELECTARG1);
+            dev->SetTextureStageState(0, D3DTSS_ALPHAARG1, D3DTA_TEXTURE);
+            dev->SetTextureStageState(1, D3DTSS_COLOROP, D3DTOP_DISABLE);
+            dev->SetTextureStageState(1, D3DTSS_ALPHAOP, D3DTOP_DISABLE);
+            dev->SetSamplerState(0, D3DSAMP_MINFILTER, D3DTEXF_LINEAR);
+            dev->SetSamplerState(0, D3DSAMP_MAGFILTER, D3DTEXF_LINEAR);
+            dev->SetSamplerState(0, D3DSAMP_MIPFILTER, D3DTEXF_NONE);
+            dev->SetSamplerState(0, D3DSAMP_ADDRESSU, D3DTADDRESS_CLAMP);
+            dev->SetSamplerState(0, D3DSAMP_ADDRESSV, D3DTADDRESS_CLAMP);
+
+            const float fullW = L.bbW;
+            const float fullH = L.bbH;
+            const float halfW = fullW * 0.5f;
+            const float uvMaxU = L.unitsW / static_cast<float>(texW);
+            const float uvMaxV = L.unitsH / static_cast<float>(texH);
+
+            for (int eye = 0; eye < 2; ++eye) {
+                const XRBridgeEyeView& v = views[eye];
+                const float* E = v.rotationDelta;
+                const float tl = std::tan(v.angleLeft), tr = std::tan(v.angleRight);
+                const float tu = std::tan(v.angleUp), td = std::tan(v.angleDown);
+                if (tr - tl <= 1e-3f || tu - td <= 1e-3f)
+                    continue;
+                float eyePosRef[3] = {};
+                for (int axis = 0; axis < 3; ++axis)
+                    for (int k = 0; k < 3; ++k)
+                        eyePosRef[axis] += v.positionMeters[k] * pFrame[axis * 3 + k];
+                const float halfX0 = eye ? halfW : 0.0f;
+
+                constexpr float kNearZ = 0.05f;
+                struct ClipVert {
+                    float vx, vy, vz, u, v;
+                };
+                const float kSx[4] = { -1.0f,  1.0f,  1.0f, -1.0f };
+                const float kSy[4] = {  1.0f,  1.0f, -1.0f, -1.0f };
+                const float kU[4]  = {  0.0f, uvMaxU, uvMaxU,  0.0f };
+                const float kV[4]  = {  0.0f,  0.0f, uvMaxV, uvMaxV };
+                ClipVert poly[4];
+                for (int c = 0; c < 4; ++c) {
+                    float p[3];
+                    for (int i = 0; i < 3; ++i)
+                        p[i] = g_menuAnchorPos[i] + g_menuAnchorRight[i] * (g_menuHalfWm * kSx[c]) - eyePosRef[i];
+                    p[1] += g_menuHalfHm * kSy[c];
+                    poly[c] = {
+                        p[0] * E[0] + p[1] * E[1] + p[2] * E[2],
+                        p[0] * E[3] + p[1] * E[4] + p[2] * E[5],
+                        p[0] * E[6] + p[1] * E[7] + p[2] * E[8],
+                        kU[c],
+                        kV[c]
+                    };
+                }
+
+                ClipVert clipped[8];
+                int outCount = 0;
+                for (int i = 0; i < 4; ++i) {
+                    const ClipVert& a = poly[i];
+                    const ClipVert& b = poly[(i + 1) & 3];
+                    const bool aIn = a.vz >= kNearZ;
+                    const bool bIn = b.vz >= kNearZ;
+                    if (aIn && bIn) {
+                        clipped[outCount++] = b;
+                    } else if (aIn && !bIn) {
+                        const float t = (kNearZ - a.vz) / (b.vz - a.vz);
+                        clipped[outCount++] = {
+                            a.vx + (b.vx - a.vx) * t,
+                            a.vy + (b.vy - a.vy) * t,
+                            kNearZ,
+                            a.u + (b.u - a.u) * t,
+                            a.v + (b.v - a.v) * t
+                        };
+                    } else if (!aIn && bIn) {
+                        const float t = (kNearZ - a.vz) / (b.vz - a.vz);
+                        clipped[outCount++] = {
+                            a.vx + (b.vx - a.vx) * t,
+                            a.vy + (b.vy - a.vy) * t,
+                            kNearZ,
+                            a.u + (b.u - a.u) * t,
+                            a.v + (b.v - a.v) * t
+                        };
+                        clipped[outCount++] = b;
+                    }
+                }
+                if (outCount < 3)
+                    continue;
+
+                MenuQuadVertex fan[8];
+                for (int c = 0; c < outCount; ++c) {
+                    const ClipVert& cv = clipped[c];
+                    const float ndcX = (2.0f * (cv.vx / cv.vz) - (tr + tl)) / (tr - tl);
+                    const float ndcY = (2.0f * (cv.vy / cv.vz) - (tu + td)) / (tu - td);
+                    fan[c].x = halfX0 + (ndcX + 1.0f) * 0.5f * halfW;
+                    fan[c].y = (1.0f - ndcY) * 0.5f * fullH;
+                    fan[c].z = 0.5f;
+                    fan[c].rhw = 1.0f / cv.vz;
+                    fan[c].u = cv.u;
+                    fan[c].v = cv.v;
+                }
+
+                RECT half = { static_cast<LONG>(halfX0), 0, static_cast<LONG>(halfX0 + halfW),
+                    static_cast<LONG>(fullH) };
+                dev->SetScissorRect(&half);
+                dev->SetRenderState(D3DRS_SCISSORTESTENABLE, TRUE);
+                dev->DrawPrimitiveUP(D3DPT_TRIANGLEFAN, outCount - 2, fan, sizeof(MenuQuadVertex));
+            }
+
+            dev->SetRenderState(D3DRS_SCISSORTESTENABLE, FALSE);
+            dev->SetTexture(0, nullptr);
+            if (savedQuad) {
+                savedQuad->Apply();
+                savedQuad->Release();
+            }
+            drewWorldQuad = true;
+        }
+    }
+
+    if (!drewWorldQuad) {
+        dd->DisplayPos = ImVec2(0, 0);
+        dd->DisplaySize = ImVec2(L.bbW, L.bbH);
+        std::vector<ImVec4> clips;
+        for (int n = 0; n < dd->CmdListsCount; ++n)
+            for (const ImDrawCmd& cmd : dd->CmdLists[n]->CmdBuffer)
+                clips.push_back(cmd.ClipRect);
+
+        const int passes = L.stereo ? 2 : 1;
+        for (int e = 0; e < passes; ++e) {
+            size_t ci = 0;
+            for (int n = 0; n < dd->CmdListsCount; ++n) {
+                ImDrawList* list = dd->CmdLists[n];
+                for (ImDrawVert& v : list->VtxBuffer) {
+                    if (e == 0) {
+                        v.pos.x = v.pos.x * L.sx + L.ox[0];
+                        v.pos.y = v.pos.y + L.oy[0];
+                    } else {
+                        v.pos.x += L.ox[1] - L.ox[0];
+                        v.pos.y += L.oy[1] - L.oy[0];
+                    }
+                }
+                for (ImDrawCmd& cmd : list->CmdBuffer) {
+                    const ImVec4& c = clips[ci++];
+                    const float x0 = L.stereo ? L.clipX0[e] : 0.0f, x1 = L.stereo ? L.clipX1[e] : L.bbW;
+                    cmd.ClipRect.x = (std::max)(x0, c.x * L.sx + L.ox[e]);
+                    cmd.ClipRect.z = (std::min)(x1, c.z * L.sx + L.ox[e]);
+                    cmd.ClipRect.y = (std::max)(0.0f, c.y + L.oy[e]);
+                    cmd.ClipRect.w = (std::min)(L.bbH, c.w + L.oy[e]);
+                }
+            }
+            ImGui_ImplDX9_RenderDrawData(dd);
+        }
     }
 
     if (began)
@@ -1094,10 +1669,58 @@ int TabFlags(int index)
 const ImVec4 kGood(0.5f, 0.85f, 0.5f, 1);
 const ImVec4 kNotice(0.95f, 0.75f, 0.3f, 1);
 
+void DrawPlayModeSelector(AllSettings& s, bool& changed)
+{
+    ImGui::SeparatorText("Play mode");
+    int mode = (s.menu.playMode < 0 || s.menu.playMode > 2) ? 0 : s.menu.playMode;
+    bool switched = false;
+    if (ImGui::RadioButton("VR First-Person (6DOF)", mode == 0)) {
+        mode = 0;
+        switched = true;
+    }
+    HelpMarker("Full 1st-person VR camera with 6DOF arms and head-locked aiming.");
+    ImGui::SameLine();
+    if (ImGui::RadioButton("VR Third-Person", mode == 1)) {
+        mode = 1;
+        switched = true;
+    }
+    HelpMarker("Over-the-shoulder VR with horizon locked to your head, right-stick pitch disabled, "
+               "vertical aim via head pitch, and horizontal aim via both right stick and head yaw.");
+    ImGui::SameLine();
+    if (ImGui::RadioButton("Flat Vanilla", mode == 2)) {
+        mode = 2;
+        switched = true;
+    }
+    HelpMarker("Plays on a normal flat monitor with vanilla 3rd-person camera and mouse/gamepad input, "
+               "while preserving your saved VR settings for when you switch back. "
+               "Press Insert or Ctrl+M on keyboard (or both sticks on a gamepad) to reopen the mod menu.");
+
+    if (switched && mode != s.menu.playMode) {
+        s.menu.playMode = mode;
+        s.cam.firstPerson = (mode == 0);
+        s.cam.vrThirdPersonHeadAim = (mode == 1);
+        changed = true;
+        if (mode == 2) {
+            VRBridge_RequestXrMode(false);
+            g_open = false;
+        } else if (VRBridge_IsAvailable()) {
+            VRBridgeStatus vr;
+            VRBridge_GetStatus(vr);
+            if (!vr.modeEnabled)
+                VRBridge_RequestXrMode(true);
+        }
+    }
+}
+
 void DrawCameraTab(AllSettings& s, bool& changed)
 {
+    DrawPlayModeSelector(s, changed);
     ImGui::SeparatorText("First person");
-    changed |= ImGui::Checkbox("First person camera", &s.cam.firstPerson);
+    if (ImGui::Checkbox("First person camera", &s.cam.firstPerson)) {
+        if (s.menu.playMode != 2)
+            s.menu.playMode = s.cam.firstPerson ? 0 : 1;
+        changed = true;
+    }
     changed |= ImGui::Checkbox("Show head during action cameras", &s.cam.showHeadDuringActions);
     HelpMarker("When the game swings its camera out for a kick, a vault or a grab, Chris's head pops back in so "
                "you don't see a headless body. Off keeps the head hidden no matter where the camera goes.");
@@ -1115,6 +1738,12 @@ void DrawCameraTab(AllSettings& s, bool& changed)
     HelpMarker("Holding locate swings the view onto your partner. On a flat screen that is a convenience; in "
                "a headset it is somebody taking hold of your head and turning it.\n\n"
                "The locate icons still show. Only the camera move goes.");
+    bool noPartnerBump = PartnerCollision_GetDisabled();
+    if (ImGui::Checkbox("Disable partner push collision (walk through Sheva)", &noPartnerBump)) {
+        PartnerCollision_SetDisabled(noPartnerBump);
+        changed = true;
+    }
+    HelpMarker("Allows Chris and Sheva to walk through each other freely with zero bumping, pushing, or blocking doorways. Enemy physical attacks and wall collisions remain fully functional.");
     changed |= ImGui::Checkbox("Scoped weapons stay in third person", &s.cam.scopeThirdPerson);
     HelpMarker("A scope in a headset fills one eye and blocks everything else, so rifles that zoom are more "
                "or less unusable.\n\n"
@@ -1140,10 +1769,9 @@ void DrawCameraTab(AllSettings& s, bool& changed)
                "While the game is driving, the view faces the way your character faces and your own head turning is "
                "added on top, so a revive or a vault stops spinning you.");
     ImGui::EndDisabled();
-    changed |= ImGui::SliderFloat("Near clip", &s.stereo.nearPlaneUnits, 0.0f, 40.0f, "%.0f units");
-    HelpMarker("How close something can get before it is clipped away. 0 keeps the game's own, which is tuned for "
-               "a camera behind your shoulder and lets you look down into your own chest. Raise it until your body "
-               "stops showing; too high and things you lean close to start disappearing.");
+    changed |= ImGui::SliderFloat("Near clip", &s.stereo.nearPlaneUnits, 0.0f, 40.0f, s.stereo.nearPlaneUnits <= 0.0f ? "Default (1 cm)" : "%.1f cm");
+    HelpMarker("How close something can get before it is clipped away. Default is 1 cm, allowing hands and weapons "
+               "to be brought right up to your eyes without clipping. Set higher if your chest shows when looking down.");
 
     ImGui::SeparatorText("Flat screen view");
     changed |= ImGui::SliderFloat("Field of view", &s.cam.flatFovDeg, 50.0f, 120.0f, "%.0f deg");
@@ -1180,10 +1808,27 @@ void DrawCameraTab(AllSettings& s, bool& changed)
     ImGui::EndDisabled();
     HelpMarker(FilterPatch_IsAvailable() ? "The heavy yellow grade over everything. Untick for the original look."
                                          : "This game executable doesn't match the one the patch was made for.");
+    ImGui::BeginDisabled(!FilterPatch_IsHazeAvailable());
+    changed |= ImGui::Checkbox("Remove heat haze / mirage effect", &s.hazeRemoved);
+    ImGui::EndDisabled();
+    HelpMarker(FilterPatch_IsHazeAvailable()
+            ? "Removes the screen-space heat distortion mirage shimmer that causes double-vision ghosting in VR."
+            : "This game executable doesn't match the one the haze patch was made for.");
+    changed |= ImGui::SliderFloat("VR exposure (EV)", &s.vrExposureEv, -1.0f, 1.5f, "%+.2f EV");
+    HelpMarker("Linear exposure boost applied in VR before tone display. Raises dark scene illumination "
+               "(such as the mines) without lifting true black into washed-out grey.");
+    changed |= ImGui::SliderFloat("VR contrast", &s.vrContrast, 0.75f, 1.40f, "%.2f");
+    HelpMarker("Adjusts midtone contrast in VR around 0.50 (higher deepens shadows/punch, lower softens).");
+    if (ResetButton("vrpicture")) {
+        s.vrExposureEv = 0.0f;
+        s.vrContrast = 1.0f;
+        changed = true;
+    }
 }
 
 void DrawVrTab(AllSettings& s, bool& changed)
 {
+    DrawPlayModeSelector(s, changed);
     VRBridgeStatus vr;
     VRBridge_GetStatus(vr);
 
@@ -1266,6 +1911,10 @@ void DrawVrTab(AllSettings& s, bool& changed)
                    "modifier. The thumbrest option only exists on Quest and Rift Touch controllers.");
         changed |= ImGui::SliderFloat("Stick deadzone", &s.xrInput.deadzone, 0.0f, 0.5f, "%.2f");
         HelpMarker("How much of the stick's centre to ignore. Raise it if you drift while standing still.");
+        changed |= ImGui::Checkbox("Body follows your head", &s.xrInput.bodyFollowsHead);
+        HelpMarker("Your character's body always faces where your headset faces, and the right stick turns the "
+                   "whole room. Your view, hands and walking direction all stay true to your real head. Not "
+                   "applied while aiming - the gun takes the body then. Replaces 'Look to turn'.");
         changed |= ImGui::Checkbox("Look to turn", &s.xrInput.headTurn);
         HelpMarker("Turn your head and your character turns to face the same way, so his body is always where "
                    "you are looking. Your thumb still works; the two add together. Turning back stops him, "
@@ -1310,6 +1959,8 @@ void DrawVrTab(AllSettings& s, bool& changed)
                    "instead of painting over the result. Held items follow the hand with it on, and stay "
                    "behind with it off. On is the intended setting; it is here so it can be taken away.");
 #endif
+        changed |= ImGui::Checkbox("Disable mouse in game", &s.xrInput.disableGameMouse);
+        HelpMarker("Blocks physical mouse input from moving the camera or firing weapons in the game during VR.");
         changed |= ImGui::Checkbox("Turn the gun with your hand", &s.xrInput.armIkWrist);
         DrawArmCalibration();
         changed |= ImGui::SliderFloat("Arm reach", &s.xrInput.armIkScale, 0.5f, 2.0f, "%.2fx");
@@ -1333,6 +1984,24 @@ void DrawVrTab(AllSettings& s, bool& changed)
         HelpMarker("How thick a body is. Raise it if you can push into somebody before you feel them; lower it "
                    "if you cannot reach past an arm to what is behind it.");
         ImGui::EndDisabled();
+        changed |= ImGui::Checkbox("Untwist torso and square shoulders", &s.xrInput.untwistTorso);
+        HelpMarker("Squares Chris\'s chest and shoulders with your physical torso in VR, untwisting the 3rd-person bladed stance.");
+        if (ImGui::TreeNode("Hand & Controller Alignment")) {
+            changed |= ImGui::SliderFloat("Reach multiplier", &s.xrInput.armReachMult, 0.70f, 1.40f, "%.2fx");
+            HelpMarker("1.00x gives true 1:1 hand tracking and allows elbows to bend immediately when hands are pulled toward the chest.");
+            changed |= ImGui::SliderFloat("Shoulder pull on reach", &s.xrInput.shoulderForwardPull, 0.0f, 1.5f, "%.2f");
+            HelpMarker("How much your shoulder bone slides forward as you reach your hands forward, giving extra natural reach.");
+            changed |= ImGui::SliderFloat("Hand forward/back", &s.xrInput.handOffsetZCm, -30.0f, 30.0f, "%.1f cm");
+            HelpMarker("Shifts Chris\'s hands forward or backward along the controller.");
+            changed |= ImGui::SliderFloat("Hand up/down", &s.xrInput.handOffsetYCm, -30.0f, 30.0f, "%.1f cm");
+            HelpMarker("Shifts Chris\'s hands up or down relative to the controller.");
+            changed |= ImGui::SliderFloat("Hand left/right", &s.xrInput.handOffsetXCm, -30.0f, 30.0f, "%.1f cm");
+            HelpMarker("Shifts Chris\'s hands left or right relative to the controller.");
+            changed |= ImGui::SliderFloat("Hand pitch", &s.xrInput.handPitchDeg, -90.0f, 90.0f, "%.0f deg");
+            changed |= ImGui::SliderFloat("Hand yaw", &s.xrInput.handYawDeg, -90.0f, 90.0f, "%.0f deg");
+            changed |= ImGui::SliderFloat("Hand roll", &s.xrInput.handRollDeg, -90.0f, 90.0f, "%.0f deg");
+            ImGui::TreePop();
+        }
         changed |= ImGui::Checkbox("Your body leans with you", &s.xrInput.spineLean);
         HelpMarker("Lean out from cover and your character leans too, from the base of his spine, instead of "
                    "only the camera moving. Needs leaning and peeking turned on, since it follows the same "
@@ -1349,11 +2018,8 @@ void DrawVrTab(AllSettings& s, bool& changed)
                    "movement, and it does nothing while you are aiming because the game will not let you walk "
                    "then. This is the only kind of dodging that moves what an enemy can hit.");
         ImGui::BeginDisabled(!s.xrInput.roomStep);
-        changed |= ImGui::SliderFloat("Before he starts", &s.xrInput.roomStepDeadM, 0.05f, 0.40f, "%.2f m");
-        HelpMarker("How far you can lean and shift about before his legs get involved. Too small and he "
-                   "shuffles while you stand still; too large and a real step does nothing.");
-        changed |= ImGui::SliderFloat("Flat out at", &s.xrInput.roomStepFullM, 0.20f, 1.50f, "%.2f m");
-        HelpMarker("How far out of place you have to be before he is running to catch up.");
+        changed |= ImGui::SliderFloat("Before he starts", &s.xrInput.roomStepDeadM, 0.00f, 0.40f, "%.2f m");
+        HelpMarker("How far you can lean and shift about before the capsule steps (0.00 m = direct 1:1 roomscale follow).");
         ImGui::EndDisabled();
         changed |= ImGui::Checkbox("Holsters", &s.xrInput.holsters);
         HelpMarker("Reach to a spot on your body and squeeze the gun hand's grip to draw from it. Over your "
@@ -1365,9 +2031,9 @@ void DrawVrTab(AllSettings& s, bool& changed)
                    "squeeze its grip. Long guns then point along the line between your hands. With holsters "
                    "on, that grip no longer readies the knife; the knife comes from its holster.");
         ImGui::BeginDisabled(!s.xrInput.twoHanded);
-        changed |= ImGui::SliderFloat("Support hand height", &s.xrInput.twoHandRaiseCm, -5.0f, 15.0f, "%.1f cm");
-        HelpMarker("Where your other hand sits on a rifle, shotgun or SMG. Raise it if the hand hangs under "
-                   "the gun, lower it if it sinks into it. Changes show while you are holding.");
+        changed |= ImGui::SliderFloat("Support hand height", &s.xrInput.twoHandRaiseCm, -10.0f, 10.0f, "%.1f cm");
+        HelpMarker("Vertical trim for where your off hand grips under a rifle, shotgun or SMG. 0 sits under the "
+                   "barrel automatically; adjust if you want it slightly lower or higher.");
         changed |= ImGui::Checkbox("Lock the gun in the hand", &s.xrInput.gunLock);
         HelpMarker("The weapon keeps the place in your hand it already had, instead of being rebuilt every frame "
                    "from the character's animation. This is what takes out the shake while firing and the hop on "
@@ -1402,6 +2068,9 @@ void DrawVrTab(AllSettings& s, bool& changed)
         HelpMarker("Aim your controller at the menu and the cursor goes where you point, trigger to click and "
                    "grip for a right click. The mouse and the pad still work; whichever you used last is the "
                    "one in charge.");
+        changed |= ImGui::Checkbox("VR menu follows your head", &s.menu.vrMenuFollowsHead);
+        HelpMarker("Off (default) leaves this menu hanging still in space right where you opened it so you can "
+                   "look around freely. Turn on to lock the menu to your head.");
         changed |= ImGui::Checkbox("Tell the game where you are looking from", &s.xrInput.cameraFollowsEye);
         HelpMarker("The mod replaces the view the renderer draws with, but the game keeps its own camera "
                    "and sorts see-through surfaces, measures fade distances and picks detail levels from "
@@ -1566,6 +2235,16 @@ void DrawVrTab(AllSettings& s, bool& changed)
         HelpMarker("How hard a swing has to be. Lower it if your swings are not landing, raise it if the knife "
                    "goes in while you are only moving about.");
         ImGui::EndDisabled();
+        changed |= ImGui::Checkbox("Gun melee on stunned enemies", &s.xrInput.gunMelee);
+        HelpMarker("When a melee prompt (X) appears on a stunned enemy, step in and swing your gun or hand into them "
+                   "to trigger the melee attack in 1st-person without playing the canned animation. Keeps full damage, "
+                   "enemy blowback, and online co-op sync.");
+        changed |= ImGui::Checkbox("Push movable objects with hands & guns", &s.xrInput.handPushObjects);
+        HelpMarker("Physically shove Havok loose objects (crates, boxes, barrels, bottles, chairs, ragdolls) "
+                   "and smash breakable crates/barrels/pots using either VR hand or your equipped weapon.");
+        changed |= ImGui::Checkbox("Freeform gun melee on enemies", &s.xrInput.gunBashEnemies);
+        HelpMarker("Physically pistol-whip or rifle-butt any live enemy at any time by swinging an equipped "
+                   "firearm into them (blunt stagger + light damage, online co-op synced).");
 #if RE5VR_DIAGNOSTICS
         changed |= ImGui::Checkbox("Measure holster spots", &s.xrInput.holsterMeasure);
         HelpMarker("Prints where your gun hand is, in body coordinates, every time you squeeze its grip. "
@@ -1619,6 +2298,21 @@ void DrawVrTab(AllSettings& s, bool& changed)
                    "lower it and raise it again to recentre after you turn your chair.");
         ImGui::EndDisabled();
     }
+
+    ImGui::SeparatorText("3rd-person actions");
+    changed |= ImGui::Checkbox("Enable 3rd-person actions", &s.cam.thirdPersonActions);
+    HelpMarker("Automatically switches to 3rd-person camera, full body visibility, and native animations for the "
+               "checked action categories below, then smoothly returns to 1st-person VR.");
+    ImGui::BeginDisabled(!s.cam.thirdPersonActions);
+    ImGui::Indent();
+    changed |= ImGui::Checkbox("Action sequences (melee, QTE, co-op)", &s.cam.tpActionSequences);
+    changed |= ImGui::Checkbox("Ladders", &s.cam.tpLadders);
+    changed |= ImGui::Checkbox("Picking up items", &s.cam.tpPickups);
+    changed |= ImGui::Checkbox("Jumping / climbing", &s.cam.tpJumping);
+    changed |= ImGui::Checkbox("Doors & chests", &s.cam.tpDoorsAndChests);
+    changed |= ImGui::Checkbox("When knocked down", &s.cam.tpKnockdown);
+    ImGui::Unindent();
+    ImGui::EndDisabled();
 
     ImGui::SeparatorText("Resolution");
     {
@@ -1708,6 +2402,9 @@ void DrawVrTab(AllSettings& s, bool& changed)
     changed |= ImGui::SliderFloat("Lean distance", &s.stereo.leanScale, 0.0f, 3.0f, "%.2fx");
     HelpMarker("1.00x moves the game as far as you really move. Higher reaches further out from cover for the same "
                "lean, at the cost of feeling less like your own body.");
+    changed |= ImGui::Checkbox("Vertical step smoothing", &s.stereo.verticalStepSmooth);
+    HelpMarker("Softens vertical camera bounce when walking in roomscale. Leave off for 1:1 vertical tracking "
+               "without reprojection lag when slowly ducking or rising.");
     if (ImGui::Button("Recentre lean"))
         StereoTest_RecentreLean();
     ImGui::EndDisabled();
@@ -1908,12 +2605,15 @@ void DrawVrTab(AllSettings& s, bool& changed)
         changed |= ImGui::Checkbox("Match culling to the headset's FOV", &s.cam.vrMatchCullFov);
         HelpMarker("Tells the game to draw everything the headset can see. Off falls back to the game's 90 "
                    "degrees, and things at the edge of your view vanish.");
+        changed |= ImGui::SliderFloat("Culling FOV margin", &s.cam.vrCullMarginPct, 0.0f, 100.0f, "%.0f%%");
+        HelpMarker("Extra margin added on top of the headset's FOV to prevent any edge/vertical culling popping.");
         changed |= ImGui::Checkbox("Mono post-processing (light-leak fix)", &s.stereo.monoSmallTargets);
         if (ResetButton("advanced")) {
             s.vr.headPredictMs = g_defaults.vr.headPredictMs;
             s.vr.headRotationGain = g_defaults.vr.headRotationGain;
             s.stereo.fovWiden = g_defaults.stereo.fovWiden;
             s.cam.vrMatchCullFov = g_defaults.cam.vrMatchCullFov;
+            s.cam.vrCullMarginPct = g_defaults.cam.vrCullMarginPct;
             s.stereo.monoSmallTargets = g_defaults.stereo.monoSmallTargets;
             changed = true;
         }
@@ -2110,7 +2810,7 @@ void DrawStatusTab()
 void DrawMenuTab(AllSettings& s, bool& changed, bool& resetAll)
 {
     ImGui::SeparatorText("Menu");
-    changed |= ImGui::SliderFloat("Text size", &s.menu.uiScale, 0.75f, 2.0f, "%.2fx");
+    changed |= ImGui::SliderFloat("Text size", &s.menu.uiScale, 0.50f, 2.0f, "%.2fx");
     changed |= ImGui::Checkbox("Open with a click of both sticks", &s.menu.padChord);
     changed |= ImGui::Checkbox("Show the menu hint at startup", &s.menu.startupHint);
     if (ImGui::Checkbox("Check Nexus for updates at startup", &s.menu.checkForUpdates)) {
@@ -2157,16 +2857,20 @@ void DrawMenuTab(AllSettings& s, bool& changed, bool& resetAll)
 // countdown, and the menu gets out of the way so the figure is visible.
 void DrawArmCalibration()
 {
-    if (ImGui::Button("Calibrate arms (T-pose)")) {
+    ImGui::TextDisabled("Hands are auto-aligned 1:1 to VR controllers by default (zero calibration needed).");
+    if (ImGui::Button("Calibrate Full Body Trackers (T-pose)")) {
         StartTPoseCalibration();
         OpenMenu(false);
     }
     ImGui::SameLine();
-    ImGui::TextDisabled(ArmIk_IsCalibrated() ? "calibrated" : "not calibrated");
-    HelpMarker("Also on a hold of both sticks, which recentres at the same time. Stand with your arms "
-               "straight out to the sides and your palms down. It measures where your shoulders are and "
-               "how long each of your arms is, sizes the character to match, and takes the angle your "
-               "controllers are at as level - so aiming does not need a trigger pull to find it.");
+    if (ImGui::Button("Reset to Default 1:1 Hands")) {
+        ArmIk_ResetCalibration();
+    }
+    ImGui::SameLine();
+    ImGui::TextDisabled(ArmIk_IsCalibrated() ? "(custom calibrated)" : "(1:1 auto-aligned)");
+    HelpMarker("Default mode automatically aligns wrists 1:1 to VR controllers without calibration. "
+               "Calibration is ONLY intended for full-body tracking setups. If you ever calibrated accidentally, "
+               "click 'Reset to Default 1:1 Hands' to return to neutral.");
 }
 
 #if RE5VR_DIAGNOSTICS
@@ -2900,6 +3604,7 @@ bool Menu_IsDrawing()
 
 void Menu_OnBeforeReset()
 {
+    ReleaseMenuSurface();
     if (g_imguiReady)
         ImGui_ImplDX9_InvalidateDeviceObjects();
 }
@@ -2936,15 +3641,43 @@ void Menu_OnPresent(IDirect3DDevice9* device)
         if (g_prefs.checkForUpdates)
             UpdateCheck_Start();
         if (g_prefs.autoStartVr && VRBridge_IsAvailable()) {
+            if (g_prefs.playMode == 2) {
+                AllSettings s = CaptureSettings();
+                s.menu.playMode = 0;
+                ApplySettings(s);
+                SaveSettings(s);
+            }
             Log_Printf("Menu: starting VR automatically (StartInVR=1)");
             VRBridge_RequestXrMode(true);
+        }
+    }
+
+    // Hot-reload external edits to re5vr.ini every 500 ms when no local menu save is pending.
+    {
+        static ULONGLONG s_lastIniCheckMs = 0;
+        if (!g_dirty && g_iniPath[0] && nowMs - s_lastIniCheckMs >= 500) {
+            s_lastIniCheckMs = nowMs;
+            FILETIME ft = {};
+            if (ReadIniWriteTime(&ft) && CompareFileTime(&ft, &g_lastIniWriteTime) != 0) {
+                AllSettings s = CaptureSettings();
+                LoadSettings(s);
+                const std::string reloaded = Serialize(s);
+                if (reloaded != g_savedSnapshot) {
+                    ApplySettings(s);
+                    g_savedSnapshot = reloaded;
+                    Log_Printf("Menu: hot-reloaded settings from %s", g_iniPath);
+                }
+            }
         }
     }
 
     // ---- Open / close ----
     const bool wasOpen = g_open;
     static bool s_prevInsert = false;
-    const bool insert = GameIsForeground() && (GetAsyncKeyState(VK_INSERT) & 0x8000) != 0;
+    const bool fg = GameIsForeground();
+    const bool ctrlM = ((GetAsyncKeyState(VK_CONTROL) & 0x8000) != 0)
+        && ((GetAsyncKeyState('M') & 0x8000) != 0);
+    const bool insert = fg && (((GetAsyncKeyState(VK_INSERT) & 0x8000) != 0) || ctrlM);
     if (insert && !s_prevInsert)
         OpenMenu(!g_open);
     s_prevInsert = insert;
@@ -2999,15 +3732,11 @@ void Menu_OnPresent(IDirect3DDevice9* device)
             if (!gripped && !s_theatred && !s_recentered && nowMs - s_chordSinceMs >= kRecenterHoldMs
                 && CameraRigHook_IsVrActive()) {
                 s_recentered = true;
-                // Merged with the recentre (2026-09-19): one gesture, and the
-                // recentre happens when the countdown fires rather than now, so
-                // both are taken from the same pose. Holding again cancels.
                 if (g_calFiresAtMs) {
                     g_calFiresAtMs = 0;
                     Log_Printf("Menu: T-pose calibration cancelled");
-                } else {
-                    StartTPoseCalibration();
                 }
+                VRBridge_RequestRecenter("two-stick hold");
             }
         } else if (s_chordSinceMs) {
             const ULONGLONG heldMs = nowMs - s_chordSinceMs;
@@ -3106,6 +3835,8 @@ void Menu_OnPresent(IDirect3DDevice9* device)
     if (costumeMs && (g_calFiresAtMs || costumeAgeSec >= kCostumeSec))
         ArmIk_ClearCostumeChanged();
     const bool showCostume = costumeMs && !g_calFiresAtMs && costumeAgeSec < kCostumeSec;
+    if (!g_open)
+        g_menuAnchored = false;
     if (!g_open && !showHint && !showNotice && !showAimTuning && !g_calFiresAtMs && !showCostume)
         return;
     if (device->TestCooperativeLevel() != D3D_OK)
@@ -3123,6 +3854,7 @@ void Menu_OnPresent(IDirect3DDevice9* device)
     if (!EnsureImGui(device))
         return;
     const Layout L = ComputeLayout(desc.Width, desc.Height);
+    UpdateMenuWorldAnchor(L);
     EnsureFont(L.fontPx);
 
     ImGuiIO& io = ImGui::GetIO();

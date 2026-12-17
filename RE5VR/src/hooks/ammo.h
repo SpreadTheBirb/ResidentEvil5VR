@@ -74,6 +74,7 @@ int Ammo_Slots(AmmoSlot* out, int max);
 // back. An id that matches nothing falls back too rather than failing: a
 // weapon with no id-shaped field must still be reloadable.
 void Ammo_PreferWeaponId(unsigned id, bool have);
+void Ammo_PreferOwner(const void* ownerSlot);
 
 // The one the game is working on: the pinned weapon if there is one, and
 // otherwise the most recently written, which while you are shooting alone is
@@ -88,6 +89,8 @@ void Ammo_Dump();
 // owner record is known, the copy it is refreshed from - otherwise the next
 // sync would simply put the old number back.
 bool Ammo_SetLoaded(int rounds);
+bool Ammo_SetLoadedFor(unsigned char* magPtr, int rounds);
+bool Ammo_ReadSlot(unsigned char* magPtr, AmmoSlot& out);
 bool Ammo_SetReserve(int rounds);
 
 // A reload, in the two halves the gesture has. Ejecting empties the gun;
@@ -107,4 +110,20 @@ bool Ammo_SetReserve(int rounds);
 void Ammo_FindTheBag();
 
 bool Ammo_Eject(bool keepTheRounds);
+bool Ammo_EjectSlot(unsigned char* magPtr, bool keepTheRounds);
 bool Ammo_Seat(int* tookOut);
+
+// Loads 1 shell into a tube-fed weapon (e.g. shotgun, ammoItemId = 0x0203)
+// by honestly deducting 1 from the player's inventory stack at character+0x21A0.
+// Returns: 1 = loaded 1 shell directly, 2 = only 1 shell left in inventory
+// (caller should trigger native reload so RE5 deletes the empty stack cleanly),
+// 0 = full / no ammo / unavailable.
+int Ammo_LoadOneShell(unsigned char* magPtr, unsigned ammoItemId,
+    int* outLoaded, int* outCapacity, int* outTotalReserve);
+
+// Loads up to `maxToTake` rounds of `ammoItemId` directly from the player's
+// inventory slots into `magPtr` (updating both weapon count and reserve mirror)
+// without asking RE5 to play a stock reload animation or audio.
+// Returns the number of rounds taken (0 if unavailable/full/no stack).
+int Ammo_LoadFromInventory(unsigned char* magPtr, unsigned ammoItemId, int maxToTake,
+    int* outLoaded, int* outCapacity, int* outTotalReserve);

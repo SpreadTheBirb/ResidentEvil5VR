@@ -2,6 +2,7 @@
 
 #include <windows.h>
 #include <Xinput.h>
+#include <cstdint>
 
 // Motion controllers as a gamepad (v0.4.3).
 //
@@ -41,6 +42,7 @@ enum class XrDpadMethod {
 
 struct XrInputSettings {
     bool enabled = true;
+    bool gamepadMode = false; // VR Third-Person: controllers act as a pure Xbox gamepad (no 6DOF hands/gestures)
     int dpadMethod = 0; // an XrDpadMethod, kept as an int so it stores in re5vr.ini
     float deadzone = 0.15f; // stick centre to ignore, as a fraction of full tilt
     bool swapHands = false; // left-handed: the hands trade roles
@@ -103,7 +105,7 @@ struct XrInputSettings {
     // Developer diagnostic: widen the culling frustum on EVERY camera, not just
     // while the game looks like it has taken the camera. Costs frames; the point
     // is to tell a fix that did not work from a fix that never ran.
-    bool wideCullAlways = false;
+    bool wideCullAlways = true;
     // Developer: work out which joints are the arms, and report them. The first
     // step of arm IK - see FindArms in camera_rig_hook.cpp.
     bool findArms = false;
@@ -128,10 +130,11 @@ struct XrInputSettings {
     float gunScale = 1.0f;
     // Point with the body: the character turns to the heading the controller
     // points at, instead of a servo asking the stick to get there.
-    bool absoluteYaw = true;
+    bool absoluteYaw = false;
     // 6DOF: each of your hands drives the matching arm, so where you hold a
     // controller is where the character's hand goes. See hooks/arm_ik.cpp.
-    bool armIk = false;
+    bool armIk = true;
+    bool disableGameMouse = true;
     // How much of the way from the animation's hand to yours the arm is moved.
     // 1 is all the way; lower leaves some of the game's own pose showing.
     float armIkWeight = 1.0f;
@@ -151,7 +154,7 @@ struct XrInputSettings {
     // constant once before and taken back out, because it was changed at the same
     // time as the arm-length measurement and the two corrections fought. One at a
     // time this time.
-    float armIkWristPivotM = 0.0f;
+    float armIkWristPivotM = 0.08f;
     // Developer: pick one joint and turn it a long way, so it is obvious what
     // that joint actually drives. -1 is off. Everything else about the solve
     // carries on as normal; this lands on top.
@@ -187,6 +190,16 @@ struct XrInputSettings {
     // so the default sits in the gap. Speed is measured as one hand AGAINST the
     // other, so walking, turning and leaning move both and cancel out.
     float meleeSwingSpeed = 3.0f;
+    // Physical gun melee on stunned enemies. When a contextual melee prompt (X) is
+    // active, physically swinging your gun/hand into the stunned enemy triggers it
+    // in 1st-person while keeping your VR arms/gun in your hands (100% online-safe).
+    bool gunMelee = true;
+    // Physical pushing of dynamic Havok objects (crates, barrels, bottles, chairs, ragdolls)
+    // with both VR hands and the equipped weapon barrel.
+    bool handPushObjects = true;
+    // Freeform gun melee on NPCs (uEnemy): physically striking an enemy with an
+    // equipped firearm dispatches RE5's native networked hit capsule (sHit/sNet).
+    bool gunBashEnemies = true;
     // Holsters (2026-09-19). Reach to a place on your body and squeeze the gun
     // hand's grip, and that place is a weapon: over the left shoulder is the
     // knife, the two hips and the right shoulder and the lower back are the
@@ -229,6 +242,15 @@ struct XrInputSettings {
     // Added to the look stick rather than replacing it, so your thumb still
     // works and the two sum instead of fighting.
     bool headTurn = false;
+    // The character's capsule faces where your head faces, at all times, and
+    // the right stick turns the whole room rather than only the camera
+    // (2026-10-14, user: "just make the capsule rotate and move with the vr
+    // headset around my room"). The headset's own yaw is the only thing that
+    // decides which way the body points; the picture, the hands and the
+    // walking direction are all measured from a heading this owns, so the
+    // game camera - which follows the body - can never turn the view a second
+    // time. Not while aiming: the gun's own yaw logic has the body then.
+    bool bodyFollowsHead = true;
     // How far you can look before he starts turning, and how far before he is
     // turning as fast as the stick would.
     float headTurnDeadDeg = 25.0f;
@@ -247,7 +269,21 @@ struct XrInputSettings {
     // On with leaning (2026-09-24, user: "I think it should automatically make
     // your characters torso lean with you"). It costs nothing when leaning is
     // off, because it asks for the lean offset first and there is not one.
-    bool spineLean = true;
+    bool spineLean = false;
+    // Untwist upper torso and square shoulders (2026-11-05). Removes Capcom\'s
+    // 3rd-person combat stance twist where left shoulder is thrust forward
+    // and right shoulder tucked back, keeping Chris\'s chest naturally square in VR.
+    bool untwistTorso = true;
+
+    // Hand & Controller Alignment Tuning:
+    float handOffsetXCm = 0.0f; // Left/Right trim in cm (on top of +/-2.54 cm outward base)
+    float handOffsetYCm = 0.0f; // Up/Down trim in cm (on top of -3.32 cm base)
+    float handOffsetZCm = 0.0f; // Forward/Back trim in cm (on top of -13.54 cm base)
+    float handPitchDeg = 0.0f;  // Hand pitch in deg
+    float handYawDeg = 0.0f;    // Hand yaw in deg
+    float handRollDeg = 0.0f;   // Hand roll in deg
+    float armReachMult = 1.0f;  // Reach multiplier (default 1.0 for true 1:1 motion and natural elbow bending)
+    float shoulderForwardPull = 0.6f; // Pull shoulder forward dynamically as hands extend
     // Step in your room and he takes a step (2026-09-23). The spine covers
     // the small offsets; past what a lean can reach, his legs have to do it,
     // and his legs are the only part of this the game itself understands -
@@ -257,10 +293,10 @@ struct XrInputSettings {
     //
     // Off until tried, and it does nothing while you are aiming, because the
     // game will not let you walk then.
-    bool roomStep = false;
+    bool roomStep = true;
     // How far you can stray before his legs start, and how far before they
     // are going flat out, in metres.
-    float roomStepDeadM = 0.15f;
+    float roomStepDeadM = 0.00f;
     float roomStepFullM = 0.50f;
     // How much of your lean the body takes, and how far it is allowed to go.
     float spineLeanAmount = 1.0f;
@@ -277,9 +313,9 @@ struct XrInputSettings {
     // gun is aimed. With holsters on, that grip is no longer the knife: the
     // knife only comes from its holster, so the grip is free for this.
     bool twoHanded = true;
-    // How high on a long gun the support hand sits, in cm, on top of what the
-    // grab itself says. The first pass sat every hand under the gun.
-    float twoHandRaiseCm = 4.0f;
+    // Vertical fine-tuning trim (in cm) applied on top of the measured
+    // under-barrel foregrip anchor on a long gun.
+    float twoHandRaiseCm = 0.0f;
     // How much of a long gun's aim the support hand owns, 0 to 1. At 1 the
     // gun follows only the line between your hands, which the user found "too
     // locked": switching targets meant moving both hands together. Shared,
@@ -371,8 +407,8 @@ struct XrInputSettings {
     // -1 on either hands that weapon back to the watcher, which learns from
     // one reload and remembers it in re5vr_magbones.ini. That is the fallback
     // for a weapon these numbers turn out to be wrong for, not the default.
-    int magazineBone = 7;
-    int magazineWithBone = 8;
+    int magazineBone = -1;
+    int magazineWithBone = -1;
     // A click when the magazine leaves and one when it goes in, from
     // re5vr_magout.wav and re5vr_magin.wav beside the game. The game's own
     // reload noise still plays; these fill the silence where the mod took a
@@ -526,6 +562,8 @@ bool XrInput_GripHeld(int hand);
 // wrist tap both live where a reload passes through, and neither should fire
 // while it does.
 bool XrInput_ReloadCarrying();
+bool XrInput_ShellInHand();
+bool XrInput_IsOffHandWorldGrabHeld();
 
 // What the magazine should be doing: 0 the game's business, 1 out of the gun
 // and falling, 2 in your off hand, 3 held still in the weapon while the game
@@ -556,8 +594,23 @@ float XrInput_GetMenuScroll();
 // cursor, which is what makes a laser read as coming out of the controller.
 bool XrInput_GetMenuHand(float* xRad, float* yRad);
 
+// Gun hand's ray origin and forward direction in the recentered tracking
+// frame (meters), for intersecting a stationary world-locked VR menu quad.
+bool XrInput_GetMenuRayRef(float outOriginRef[3], float outDirRef[3], bool* click, bool* rightClick);
+
 // When the trigger last fired with the gun up (GetTickCount64), 0 if never.
 unsigned long long XrInput_LastShotMs();
+
+// True when a semi-auto handgun was fired empty under manual reload and its
+// slide is locked back awaiting a manual slide release press after reload.
+bool XrInput_IsSlideLockedBack();
+bool XrInput_Mp5BoltLocked();
+bool XrInput_ShotgunNeedsPump();
+bool XrInput_IsAimHeld();
+unsigned long long XrInput_ShotgunPumpAnimStartMs();
+// Monotonic counter incremented only when a magazine is freshly ejected/dropped,
+// so switching back to an already-magless weapon hides the mag without re-dropping it.
+uint32_t XrInput_MagDropSerial();
 
 // The pad built from the last sync. False when motion controllers are off, a
 // controller hasn't answered recently, or VR isn't running.
@@ -591,12 +644,28 @@ struct XrHandPose {
 };
 bool XrInput_GetHandPose(int hand /* 0 left, 1 right */, XrHandPose& out);
 
+enum XrTrackerRole {
+    kTrackerChest = 0,
+    kTrackerWaist = 1,
+    kTrackerLeftShoulder = 2,
+    kTrackerRightShoulder = 3,
+    kTrackerLeftElbow = 4,
+    kTrackerRightElbow = 5,
+    kTrackerLeftFoot = 6,
+    kTrackerRightFoot = 7,
+    kTrackerLeftKnee = 8,
+    kTrackerRightKnee = 9,
+    kTrackerRoleCount = 10
+};
+bool XrInput_GetTrackerPose(int role /* XrTrackerRole */, XrHandPose& out);
+
 // OpenXR-facing half. Only visible to code that has already included
 // openxr.h, so the menu and the input block don't have to.
 #if defined(XR_VERSION_1_0)
 // Actions must exist before the session does, so this is called as soon as
 // the instance is up.
-void XrInput_OnInstanceCreated(XrInstance instance);
+void XrInput_OnInstanceCreated(XrInstance instance, bool viveTrackersSupported = false,
+    bool frameControllerSupported = false);
 // Once per session, before the first frame. Attaching is final: no action can
 // be created or changed afterwards.
 void XrInput_AttachToSession(XrSession session);

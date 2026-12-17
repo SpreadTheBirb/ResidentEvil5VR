@@ -1,12 +1,15 @@
 #include "ammo.h"
 
+#include "d3d9_hooks.h"
 #include "aim_finder.h"
+#include "camera_rig_hook.h"
 
 #include "../util/log.h"
 
 #include <MinHook.h>
 #include <windows.h>
 
+#include <algorithm>
 #include <cstdio>
 #include <cstring>
 
@@ -85,6 +88,18 @@ bool TryWriteInt(void* at, int value)
         return false;
     __try {
         *static_cast<volatile int*>(at) = value;
+        return true;
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        return false;
+    }
+}
+
+bool TryWriteByte(void* at, unsigned char value)
+{
+    if (!at)
+        return false;
+    __try {
+        *static_cast<volatile unsigned char*>(at) = value;
         return true;
     } __except (EXCEPTION_EXECUTE_HANDLER) {
         return false;
@@ -184,7 +199,7 @@ void Ammo_Install()
     void* target = exe + kCallRva;
     MH_STATUS st = MH_CreateHook(target, reinterpret_cast<void*>(&AmmoHook_Stub), &g_trampoline);
     if (st == MH_OK)
-        st = MH_EnableHook(target);
+        st = Hooks_IsBatchHookInstall() ? MH_QueueEnableHook(target) : MH_EnableHook(target);
     if (st != MH_OK) {
         Log_Printf("Ammo: the hook at re5dx9.exe+%lX would not go on (%d)", kCallRva, static_cast<int>(st));
         return;
@@ -262,6 +277,7 @@ int Ammo_Slots(AmmoSlot* out, int max)
 
 unsigned g_preferId = 0;
 bool g_havePreferId = false;
+const void* g_preferOwner = nullptr;
 
 void Ammo_PreferWeaponId(unsigned id, bool have)
 {
@@ -269,18 +285,29 @@ void Ammo_PreferWeaponId(unsigned id, bool have)
     g_havePreferId = have && id != 0;
 }
 
+void Ammo_PreferOwner(const void* ownerSlot)
+{
+    g_preferOwner = ownerSlot;
+}
+
 bool Ammo_Held(AmmoSlot& out)
 {
     AmmoSlot all[kMaxSlots];
     const int n = Ammo_Slots(all, kMaxSlots);
     const AmmoSlot* best = nullptr;
-    // Two passes when a weapon is pinned: its own magazine first, and only if
-    // nothing carries that id does the old "busiest with spare rounds" rule
-    // get a say. See Ammo_PreferWeaponId.
-    for (int pass = 0; pass < (g_havePreferId ? 2 : 1) && !best; ++pass) {
-        const bool mineOnly = g_havePreferId && pass == 0;
+    // Prefer exact equipped inventory slot owner first, then weapon id, and
+    // fall back to the busiest live slot with spare rounds if neither matched.
+    for (int pass = 0; pass < 3 && !best; ++pass) {
+        if (pass == 0 && !g_preferOwner)
+            continue;
+        if (pass == 1 && !g_havePreferId)
+            continue;
+        const bool ownerOnly = (pass == 0);
+        const bool mineOnly = (pass == 1);
     for (int i = 0; i < n; ++i) {
         const AmmoSlot& s = all[i];
+        if (ownerOnly && s.owner != g_preferOwner)
+            continue;
         if (mineOnly && s.id != g_preferId)
             continue;
         // A magazine, rather than whatever else shares this code path: it has
@@ -373,37 +400,57 @@ void Ammo_Dump()
     }
 }
 
-bool Ammo_SetLoaded(int rounds)
+bool Ammo_ReadSlot(unsigned char* magPtr, AmmoSlot& out)
+{
+    if (!magPtr)
+        return false;
+    unsigned char block[0x40] = {};
+    if (!TryRead(magPtr, block, sizeof(block)))
+        return false;
+    const int i = SlotFor(magPtr);
+    out = AmmoSlot{};
+    out.mag = magPtr;
+    out.owner = (i >= 0) ? AsPointer(g_slots[i].owner) : nullptr;
+    out.hits = (i >= 0) ? static_cast<unsigned long>(g_slots[i].hits) : 0;
+    out.loaded = *reinterpret_cast<const int*>(block + kOffLoaded);
+    out.capacity = *reinterpret_cast<const int*>(block + kOffCapacity);
+    out.reserve = *reinterpret_cast<const int*>(block + kOffReserve);
+    out.mark = *reinterpret_cast<const unsigned*>(block + kOffMark);
+    out.id = *reinterpret_cast<const unsigned*>(block + kOffId);
+    out.state = *reinterpret_cast<const unsigned*>(block + kOffState);
+    out.lastMs = (i >= 0) ? g_slots[i].lastMs : 0;
+    out.alive = true;
+    return out.capacity > 0 && out.capacity <= 1000 && out.loaded >= 0 && out.loaded <= out.capacity
+        && out.reserve >= 0 && out.reserve <= 100000;
+}
+
+bool Ammo_SetLoadedFor(unsigned char* magPtr, int rounds)
 {
     AmmoSlot s;
-    if (!Ammo_Held(s) || rounds < 0 || rounds > s.capacity)
+    if (!Ammo_ReadSlot(magPtr, s) || rounds < 0 || rounds > s.capacity)
         return false;
     const int i = SlotFor(s.mag);
     bool ok = TryWriteInt(s.mag + kOffLoaded, rounds);
     // And the record it is refreshed from, or the copy above lasts one sync.
-    //
-    // Only where that record really is holding the same count, though. The
-    // weapon's own offset is proven - a watchpoint caught the store landing on
-    // it - and this one is inferred, from an address that survived the same
-    // narrowing. Inferred is not good enough to write blind into a live
-    // object, so it has to agree with what we already know before it is
-    // touched, and a session where it never agrees simply never gets written.
     if (s.owner) {
-        int mirror = 0;
-        if (TryRead(s.owner + kOffOwnerLoaded, &mirror, sizeof(mirror)) && mirror == s.loaded)
-            ok = TryWriteInt(s.owner + kOffOwnerLoaded, rounds) || ok;
-        else if (mirror != rounds)
-            Log_Printf("Ammo: the record at %p+%X holds %d, not the %d in the gun - left alone", s.owner,
-                kOffOwnerLoaded, mirror, s.loaded);
+        int mirror = -1;
+        if (TryRead(s.owner + kOffOwnerLoaded, &mirror, sizeof(mirror)) && mirror >= 0 && mirror <= s.capacity) {
+            if (mirror != rounds)
+                ok = TryWriteInt(s.owner + kOffOwnerLoaded, rounds) || ok;
+        }
     }
     if (ok && i >= 0) {
         g_slots[i].loaded = rounds;
-        // NOT the clock. That field means "when the game last changed this",
-        // and it is one of the things the picker ranks on, so bumping it here
-        // let a magazine win the ranking by having been written BY US. Choosing
-        // wrongly once then made that choice permanent.
     }
     return ok;
+}
+
+bool Ammo_SetLoaded(int rounds)
+{
+    AmmoSlot s;
+    if (!Ammo_Held(s))
+        return false;
+    return Ammo_SetLoadedFor(s.mag, rounds);
 }
 
 bool Ammo_SetReserve(int rounds)
@@ -480,32 +527,23 @@ void Ammo_FindTheBag()
         mirror);
 }
 
+bool Ammo_EjectSlot(unsigned char* magPtr, bool keepTheRounds)
+{
+    AmmoSlot s;
+    if (!Ammo_ReadSlot(magPtr, s) || s.loaded <= 0)
+        return false;
+    (void)keepTheRounds;
+    const bool ok = Ammo_SetLoadedFor(s.mag, 0);
+    Log_Printf("Ammo: magazine out with %d round(s) still in it", s.loaded);
+    return ok;
+}
+
 bool Ammo_Eject(bool keepTheRounds)
 {
     AmmoSlot s;
     if (!Ammo_Held(s) || s.loaded <= 0)
         return false;
-    // KEEPING THE ROUNDS IS NOT DONE HERE (2026-09-25, user: "I noticed that
-    // the keep existing ammo checkbox does nothing, as the mag eject always
-    // dumps you to 0 so the game always reloads a full mag and burns x amount
-    // of ammo").
-    //
-    // Exactly so, and adding them to the spare count was never going to help:
-    // that count is the mirror the game rewrites from an inventory we cannot
-    // reach, so the addition lasted about a second and the reload billed for a
-    // full magazine regardless.
-    //
-    // The rounds are kept somewhere else entirely, and without writing the
-    // inventory at all. RE5's reload TOPS UP the magazine rather than filling
-    // it from empty, so a magazine reading 8 when the reload fires costs two
-    // rounds instead of ten. The gun stays at zero for as long as you are
-    // carrying, which is the whole point of doing this by hand, and the true
-    // count goes back for the one frame before the game is asked to reload.
-    // See the reload gesture in xr_input.cpp.
-    (void)keepTheRounds;
-    const bool ok = Ammo_SetLoaded(0);
-    Log_Printf("Ammo: magazine out with %d round(s) still in it", s.loaded);
-    return ok;
+    return Ammo_EjectSlot(s.mag, keepTheRounds);
 }
 
 bool Ammo_Seat(int* tookOut)
@@ -526,4 +564,107 @@ bool Ammo_Seat(int* tookOut)
         *tookOut = take;
     Log_Printf("Ammo: magazine in, %d round(s) taken, %d left in the bag", take, s.reserve - take);
     return true;
+}
+
+int Ammo_LoadFromInventory(unsigned char* magPtr, unsigned ammoItemId, int maxToTake,
+    int* outLoaded, int* outCapacity, int* outTotalReserve)
+{
+    if (maxToTake <= 0)
+        return 0;
+
+    AmmoSlot s;
+    const bool haveSlot = (magPtr && Ammo_ReadSlot(magPtr, s)) || Ammo_Held(s);
+    if (!haveSlot || s.capacity <= 0 || s.loaded < 0 || s.loaded >= s.capacity || s.reserve <= 0)
+        return 0;
+
+    const int need = (std::min)(s.capacity - s.loaded, maxToTake);
+    if (need <= 0)
+        return 0;
+
+    void* ctrl = CameraRigHook_GetPlayerController();
+    if (!ctrl)
+        return 0;
+    unsigned char* character = nullptr;
+    if (!TryRead(static_cast<unsigned char*>(ctrl) + 0x140, &character, sizeof(character)) || !character)
+        return 0;
+
+    struct MatchingSlot {
+        unsigned char* addr;
+        int count;
+    };
+    MatchingSlot matches[24] = {};
+    int matchCount = 0;
+    int totalReserve = 0;
+
+    for (int i = 0; i < 24; ++i) {
+        unsigned char* slotAddr = character + 0x21A0 + 4 + i * 0x30;
+        unsigned char slot[0x30] = {};
+        if (!TryRead(slotAddr, slot, sizeof(slot)))
+            break;
+        if (slot[0x29] != 1)
+            continue;
+        unsigned int itemId = 0;
+        int count = 0;
+        std::memcpy(&itemId, slot + 0x04, sizeof(itemId));
+        std::memcpy(&count, slot + 0x08, sizeof(count));
+        if (itemId != ammoItemId || count <= 0 || count > 1000)
+            continue;
+        totalReserve += count;
+        if (matchCount < 24)
+            matches[matchCount++] = { slotAddr, count };
+    }
+
+    if (totalReserve <= 0 || matchCount == 0)
+        return 0;
+
+    // Drain smallest non-empty stacks first (matches original shotgun behavior).
+    std::sort(matches, matches + matchCount, [](const MatchingSlot& a, const MatchingSlot& b) {
+        return a.count < b.count;
+    });
+
+    int remaining = (std::min)(need, totalReserve);
+    int taken = 0;
+    for (int i = 0; i < matchCount && remaining > 0; ++i) {
+        unsigned char* targetSlot = matches[i].addr;
+        const int targetCount = matches[i].count;
+        if (targetCount > remaining) {
+            if (!TryWriteInt(targetSlot + 0x08, targetCount - remaining))
+                break;
+            taken += remaining;
+            remaining = 0;
+        } else {
+            if (!TryWriteInt(targetSlot + 0x08, 0))
+                break;
+            TryWriteInt(targetSlot + 0x04, 0);
+            TryWriteInt(targetSlot + 0x0C, 0);
+            TryWriteByte(targetSlot + 0x29, 0);
+            taken += targetCount;
+            remaining -= targetCount;
+        }
+    }
+
+    if (taken <= 0)
+        return 0;
+
+    if (!Ammo_SetLoadedFor(s.mag, s.loaded + taken))
+        return 0;
+    const int idx = SlotFor(s.mag);
+    const int newReserve = totalReserve - taken;
+    TryWriteInt(s.mag + kOffReserve, newReserve);
+    if (idx >= 0)
+        g_slots[idx].reserve = newReserve;
+
+    if (outLoaded)
+        *outLoaded = s.loaded + taken;
+    if (outCapacity)
+        *outCapacity = s.capacity;
+    if (outTotalReserve)
+        *outTotalReserve = newReserve;
+    return taken;
+}
+
+int Ammo_LoadOneShell(unsigned char* magPtr, unsigned ammoItemId,
+    int* outLoaded, int* outCapacity, int* outTotalReserve)
+{
+    return Ammo_LoadFromInventory(magPtr, ammoItemId, 1, outLoaded, outCapacity, outTotalReserve) > 0 ? 1 : 0;
 }

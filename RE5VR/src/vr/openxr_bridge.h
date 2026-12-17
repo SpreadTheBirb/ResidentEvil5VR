@@ -91,7 +91,15 @@ using XRBridgePoseId = unsigned long long;
 // The pose id is the one these views were located with, read under the same
 // lock: tagging the drawn frame with anything else is a head-speed-sized
 // error in the compositor.
+struct XRBridgeHandSnapshot {
+    bool valid = false;
+    float posMeters[3] = { 0.0f, 0.0f, 0.0f };
+    float rot[9] = { 1.0f, 0.0f, 0.0f, 0.0f, 1.0f, 0.0f, 0.0f, 0.0f, 1.0f };
+};
+
 bool VRBridge_GetEyeViews(XRBridgeEyeView& outLeft, XRBridgeEyeView& outRight, XRBridgePoseId* outPoseId = nullptr);
+bool VRBridge_GetEyeViewsAndHands(XRBridgeEyeView& left, XRBridgeEyeView& right,
+    XRBridgeHandSnapshot hands[2], XRBridgePoseId* outPoseId = nullptr);
 
 // The yaw-only reference the head deltas are measured against: rows 0, 1 and
 // 2 are the right, up and forward axes of "straight ahead", in the runtime's
@@ -100,6 +108,40 @@ bool VRBridge_GetEyeViews(XRBridgeEyeView& outLeft, XRBridgeEyeView& outRight, X
 // from the head and read it off against these three rows. False before the
 // reference has been captured, or while XR output is off.
 bool VRBridge_GetTrackingFrame(float outRows[9]);
+
+// Quest 3 Inside-Out Upper Body Tracking (XR_FB_body_tracking + 3-point biomechanical estimator).
+struct XRBridgeUpperBodyPose {
+    bool active = false;            // true when hardware XR_FB_body_tracking OR inside-out estimator is active
+    bool hardwareTracked = false;   // true when XR_FB_body_tracking is supplying live camera/IMU joints
+    float confidence = 0.0f;
+    bool haveNeck = false;
+    float neckMeters[3] = {};       // Cervical neck pivot in g_xrLocalSpace
+    float uprightHeadMeters[3] = {}; // Pitch/roll-compensated head anchor above neck in g_xrLocalSpace
+    bool haveChest = false;
+    float chestMeters[3] = {};      // Upper chest/sternum in g_xrLocalSpace
+    float chestForward[3] = {};     // Horizontal torso forward direction in g_xrLocalSpace
+    float chestRight[3] = {};       // Horizontal torso right direction in g_xrLocalSpace
+    float torsoYawDeg = 0.0f;       // Upper-body/chest yaw in degrees right of reference (decoupled from pure head turns)
+    float waistYawDeg = 0.0f;       // Hips/waist yaw in degrees right of reference
+    bool haveHips = false;
+    float hipsMeters[3] = {};       // Hips/pelvis in g_xrLocalSpace
+    bool haveClav[2] = {};
+    float clavMeters[2][3] = {};    // Left(0)/Right(1) clavicle in g_xrLocalSpace
+    bool haveShoulder[2] = {};
+    float shoulderMeters[2][3] = {}; // Left(0)/Right(1) shoulder (upper arm root) in g_xrLocalSpace
+    bool haveElbow[2] = {};
+    float elbowMeters[2][3] = {};   // Left(0)/Right(1) elbow in g_xrLocalSpace
+    bool haveWrist[2] = {};
+    float wristMeters[2][3] = {};   // Left(0)/Right(1) wrist in g_xrLocalSpace
+    bool haveHipsRot = false;
+    float hipsRot[9] = {};          // Hardware waist/pelvis orientation in g_xrLocalSpace
+    bool haveFoot[2] = {};
+    float footMeters[2][3] = {};    // Left(0)/Right(1) foot tracker in g_xrLocalSpace
+    float footRot[2][9] = {};       // Left(0)/Right(1) foot tracker orientation
+    bool haveKnee[2] = {};
+    float kneeMeters[2][3] = {};    // Left(0)/Right(1) knee tracker in g_xrLocalSpace
+};
+bool VRBridge_GetUpperBodyPose(XRBridgeUpperBodyPose& out);
 
 // ---- Rendered-pose tracking (2026-09-12) -------------------------------
 // A tester reported VR being janky and twitchy while the desktop split view
@@ -120,6 +162,10 @@ bool VRBridge_GetTrackingFrame(float outRows[9]);
 // The id of the eye views most recently published by the submit thread.
 // Latch this in the same breath as VRBridge_GetEyeViews.
 XRBridgePoseId VRBridge_GetCurrentPoseId();
+
+// Call from the PrePresent hook BEFORE oPresent runs to pre-tag the incoming addon slot
+// with the pose id that this frame was rendered with, eliminating submit-thread races.
+void VRBridge_PreTagPresentedSlot(XRBridgePoseId poseId);
 
 // Call from the Present hook AFTER the game has finished the frame,
 // passing the pose id that frame was rendered with. Associates it with
@@ -166,3 +212,14 @@ struct VRBridgeStatus {
     bool runtimeHalvingUs = false;   // it is pacing us well under that and inventing the rest
 };
 void VRBridge_GetStatus(VRBridgeStatus& out);
+
+// Dynamic headset refresh-rate pacing helpers (72/80/90/120/144 Hz).
+bool VRBridge_IsSessionRunning();
+float VRBridge_GetNominalDisplayPeriodMs();
+void VRBridge_WaitForNextFrameTick();
+
+// If SteamVR dashboard STAGE-shift compensation is active, transforms a raw
+// STAGE-space position (in meters) and optional row-major 3x3 basis
+// (Right/Up/Forward rows) into the compensated gameplay STAGE space so HMD,
+// controllers, and trackers stay in one consistent coordinate frame.
+void VRBridge_ApplyDashboardStageComp(float posMeters[3], float rotMat3[9]);

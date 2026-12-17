@@ -12,3 +12,7 @@ void Hooks_OnD3D9ExCreated(IDirect3D9Ex* pD3D9Ex);
 // Called once with the first device the game creates. Installs an EndScene
 // hook (frame counter + Phase 0 debug quad). Idempotent.
 void Hooks_OnDeviceCreated(IDirect3DDevice9* pDevice);
+
+// True while Hooks_OnDeviceCreated is batch-registering startup hooks so modules
+// queue via MH_QueueEnableHook and commit in a single MH_ApplyQueued() call.
+bool Hooks_IsBatchHookInstall();
